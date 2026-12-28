@@ -705,5 +705,12 @@ mod tests {
         for w in ["ទៅ", "ទៅ។"] {
             assert!(!open_end(w, &km), "{w}");
         }
+        let am = LangInfo { full_stop: '።', ..LangInfo::new("am") };
+        for w in ["ይችላል", "ይችላል።", "ከእንጨት፣", "ነገር፤"] {
+            assert!(open_end(w, &am), "{w}");
+            assert_eq!(close(w, false, &am), format!("{}...", w.trim_end_matches(['።', '፣', '፤'])), "{w}");
+            assert_eq!(close(w, true, &am), format!("{}።", w.trim_end_matches(['።', '፣', '፤'])), "{w}");
+        }
+        assert!(!open_end("ምንድን፧", &am));
     }
 }

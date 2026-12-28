@@ -419,7 +419,7 @@ impl TinyPar {
             let sc = &mut feat[3 * EMB_DIM..3 * EMB_DIM + N_SCALARS];
             sc[0] = (1.0 + clen).ln() / 5.0;
             sc[1] = (1.0 + wlen).ln() / 4.0;
-            sc[2] = if matches!(last_ch, '?' | '؟' | '？') { 1.0 } else { 0.0 };
+            sc[2] = if matches!(last_ch, '?' | '؟' | '？' | '፧') { 1.0 } else { 0.0 };
             sc[3] = if matches!(last_ch, '!' | '！') { 1.0 } else { 0.0 };
             sc[4] = if last_ch == ':' { 1.0 } else { 0.0 };
             sc[5] = if s.ends_with("...") || s.ends_with('…') { 1.0 } else { 0.0 };

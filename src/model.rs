@@ -1367,9 +1367,9 @@ pub struct LangInfo {
     pub own: String,
     /// The timed units of a word ("lang.K.units": "word", "char", "khmer"; the TZF3 "lang.K.syllables" = 1 is Khmer).
     pub units: Units,
-    /// Marks that end a sentence besides . ? ! … ។ ؟ ("lang.K.ends", Chinese 。？！).
+    /// Marks that end a sentence besides . ? ! … ។ ؟ ። ፧ ("lang.K.ends", Chinese 。？！).
     pub ends: String,
-    /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ("lang.K.trim", Chinese ，、；：).
+    /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ፣ ፤ ፥ ፦ ፡ ("lang.K.trim", Chinese ，、；：).
     pub trim: String,
 }
 
@@ -1426,7 +1426,8 @@ fn file_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
         .map(|k| {
             let code = w.text.get(&crate::compat::cat_idx("lang.", k, "")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
             let mut l = LangInfo::new(code);
-            l.full_stop = one(k, "full_stop").unwrap_or('.');
+            let default_stop = if matches!(code.as_str(), "am" | "ti") { '።' } else { '.' };
+            l.full_stop = one(k, "full_stop").unwrap_or(default_stop);
             l.quotes = w.text.get(&crate::compat::cat_idx("lang.", k, ".quotes")).and_then(|q| {
                 let mut c = q.chars();
                 Some((c.next()?, c.next()?))
