@@ -37,19 +37,20 @@ pub struct ContextGraph {
 
 impl ContextGraph {
     /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `allowed_ids`.
+    /// `dotted_i`: the language's casing of i ([`crate::model::LangInfo::dotted_i`]).
     /// Returns `None` if no biasable phrases are extracted.
-    pub fn from_sources(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], score: f32) -> Option<Self> {
-        let phrases = extract_phrases(pieces, allowed_ids, sources, MAX_PHRASES);
+    pub fn from_sources(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], score: f32, dotted_i: bool) -> Option<Self> {
+        let phrases = extract_phrases(pieces, allowed_ids, sources, MAX_PHRASES, dotted_i);
         if phrases.is_empty() {
             return None;
         }
         let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
-        Self::from_phrases(pieces, allowed_ids, &refs, score)
+        Self::from_phrases(pieces, allowed_ids, &refs, score, dotted_i)
     }
 
     /// Build a context graph from explicit phrases using `pieces` and `allowed_ids`.
     /// Returns `None` if none of the phrases encode into >= 2 valid tokens.
-    pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
+    pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32, dotted_i: bool) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
@@ -61,11 +62,11 @@ impl ContextGraph {
             // Add original casing, lowercase, and title-case variants so cased models match mid-sentence & sentence-start.
             let mut variants: Vec<String> = Vec::with_capacity(3);
             variants.push(String::from(trimmed));
-            let lower = to_lower(trimmed);
+            let lower = to_lower(trimmed, dotted_i);
             if lower != trimmed {
                 variants.push(lower.clone());
             }
-            let titled = title_case(&lower);
+            let titled = title_case(&lower, dotted_i);
             if titled != trimmed && titled != lower {
                 variants.push(titled);
             }
@@ -317,7 +318,7 @@ impl<'a> BpeEncoder<'a> {
 ///
 /// Drops common words that encode to a single BPE token (meaning the model already knows them well),
 /// URLs, emails, pure numbers, short (<3 char) tokens, and unpronounceable strings.
-pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], max_phrases: usize) -> Vec<String> {
+pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], max_phrases: usize, dotted_i: bool) -> Vec<String> {
     if max_phrases == 0 || sources.is_empty() || pieces.is_empty() {
         return Vec::new();
     }
@@ -353,7 +354,7 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
                 continue;
             }
 
-            let lower = to_lower(cleaned);
+            let lower = to_lower(cleaned, dotted_i);
             let Some(lower_ids) = bpe.encode_word(&lower) else {
                 prev_sent_end = ends_sent;
                 prev_title_word = None;
@@ -391,7 +392,7 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
                         bigram.push_str(prev_w);
                         bigram.push(' ');
                         bigram.push_str(cleaned);
-                        let bigram_key = to_lower(&bigram);
+                        let bigram_key = to_lower(&bigram, dotted_i);
                         let score = src_weight * ((prev_n + n_pieces) as f32 + 1.5);
                         add_cand(bigram_key, bigram, score);
                     }
@@ -462,17 +463,15 @@ fn ortho_flags(s: &str, mid_sentence: bool) -> (bool, bool, bool) {
     (is_mid_cap, is_camel, is_acronym)
 }
 
-fn to_lower(s: &str) -> String {
+fn to_lower(s: &str, dotted_i: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        for lc in c.to_lowercase() {
-            out.push(lc);
-        }
+        crate::text::lower(c, dotted_i, &mut out);
     }
     out
 }
 
-fn title_case(s: &str) -> String {
+fn title_case(s: &str, dotted_i: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut cap_next = true;
     for c in s.chars() {
@@ -480,9 +479,7 @@ fn title_case(s: &str) -> String {
             out.push(c);
             cap_next = true;
         } else if cap_next {
-            for uc in c.to_uppercase() {
-                out.push(uc);
-            }
+            crate::text::upper(c, dotted_i, &mut out);
             cap_next = false;
         } else {
             out.push(c);
@@ -539,12 +536,24 @@ mod tests {
                 ("hello the official channel video about Zapformer https://t.me/test добрый", 1.0),
             ],
             10,
+            false,
         );
         assert!(extracted.iter().any(|w| w.eq_ignore_ascii_case("TinyASR")), "got {extracted:?}");
         assert!(extracted.iter().any(|w| w.eq_ignore_ascii_case("Zapformer")), "got {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("channel")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("official")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("video")), "should drop common word: {extracted:?}");
+    }
+
+    /// Turkish, Azerbaijani: a word with İ is kept (its Unicode lower case, "i\u{307}", has no piece).
+    #[test]
+    fn turkish_dotted_i() {
+        let pieces: Vec<String> = ["<blk>", "▁İ", "▁i", "rem", "▁I", "▁ı", "şık"].into_iter().map(String::from).collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        assert_eq!(extract_phrases(&pieces, &allowed, &[("İrem Işık", 2.0)], 10, true), ["İrem Işık", "Işık", "İrem"]);
+        // "irem" also biases "İrem", not "Irem"
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &["irem"], 1.0, true).unwrap();
+        assert_eq!([1, 2, 4].map(|id| cg.step(0, id).1), [1.0, 1.0, 0.0]);
     }
 
     #[test]
@@ -568,11 +577,11 @@ mod tests {
             "a_b_c 1234567890 ---...!!!",
         ];
         for s in nasty {
-            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, 2.0), (s, 1.0)], f32::NAN);
-            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, -1.0)], f32::INFINITY);
-            let _ = ContextGraph::from_phrases(&pieces, &allowed, &[s], 0.0);
+            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, 2.0), (s, 1.0)], f32::NAN, false);
+            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, -1.0)], f32::INFINITY, false);
+            let _ = ContextGraph::from_phrases(&pieces, &allowed, &[s], 0.0, false);
         }
-        if let Some(cg) = ContextGraph::from_phrases(&pieces, &allowed, &["добрый"], 1.5) {
+        if let Some(cg) = ContextGraph::from_phrases(&pieces, &allowed, &["добрый"], 1.5, false) {
             // Out-of-bounds state and token IDs must never panic.
             let _ = cg.step(u16::MAX, u32::MAX);
             let _ = cg.delta(u16::MAX, u32::MAX);

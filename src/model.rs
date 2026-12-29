@@ -1385,6 +1385,11 @@ pub enum Units {
 }
 
 impl LangInfo {
+    /// Turkish and Azerbaijani: i / İ and ı / I are two letters, not one (see `text::lower`, `text::upper`).
+    pub(crate) fn dotted_i(&self) -> bool {
+        matches!(self.code.split(['-', '_']).next(), Some("tr" | "az"))
+    }
+
     pub(crate) fn new(code: &str) -> LangInfo {
         LangInfo { code: code.into(), code0: crate::compat::cat2(code, "\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
                    ends: String::new(), trim: String::new() }
@@ -2124,13 +2129,13 @@ impl Model {
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
     pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
         let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score, self.langs[lang].dotted_i())
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
         let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score, self.langs[lang].dotted_i())
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
