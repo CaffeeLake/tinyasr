@@ -24,7 +24,7 @@ struct Node {
     edges: Vec<(u32, u16)>, // sorted by token id
     fail: u16,
     pending: f32, // uncommitted bonus along current partial prefix (0 at root and at complete-match nodes)
-    output: f32,  // bonus committed when entering this node (non-zero at complete-match nodes)
+    output: f32,  // bonus committed when entering this node (its phrase, or a shorter one inside it, is complete)
 }
 
 /// Compact Aho-Corasick context graph over BPE token IDs for one language.
@@ -116,6 +116,10 @@ impl ContextGraph {
         }
 
         // 2. BFS: compute pending/output scores and Aho-Corasick failure links.
+        // `open[n]`: which tokens of the path to n are in no complete phrase yet (their bonus is pending);
+        // `ends[n]`: length of the longest phrase that ends at n, n's own or one inside its path (failure links).
+        let mut open: Vec<Vec<bool>> = vec![Vec::new(); nodes.len()];
+        let mut ends = vec![0usize; nodes.len()];
         let mut q = VecDeque::new();
         let root_edges = nodes[0].edges.clone();
         for &(_, child) in &root_edges {
@@ -124,9 +128,11 @@ impl ContextGraph {
             if is_end[c] {
                 nodes[c].output = score;
                 nodes[c].pending = 0.0;
+                ends[c] = 1;
             } else {
                 nodes[c].pending = score;
             }
+            open[c] = vec![!is_end[c]];
             q.push_back(c);
         }
 
@@ -135,18 +141,21 @@ impl ContextGraph {
             let u_edges = nodes[u].edges.clone();
             for &(tok, child) in &u_edges {
                 let c = child as usize;
-                if is_end[c] {
-                    nodes[c].output = u_pending + score;
-                    nodes[c].pending = 0.0;
-                } else {
-                    nodes[c].pending = u_pending + score;
-                }
                 let mut f = nodes[u].fail as usize;
                 while f != 0 && find_edge(&nodes[f].edges, tok).is_none() {
                     f = nodes[f].fail as usize;
                 }
                 let fail_target = find_edge(&nodes[f].edges, tok).unwrap_or(0);
                 nodes[c].fail = fail_target;
+                // a token's bonus is committed once, with the first phrase that completes over it
+                let mut path = open[u].clone();
+                path.push(true);
+                ends[c] = if is_end[c] { path.len() } else { ends[fail_target as usize] };
+                let inside = path.len() - ends[c];
+                path[inside..].fill(false);
+                nodes[c].pending = path.iter().filter(|&&o| o).count() as f32 * score;
+                nodes[c].output = u_pending + score - nodes[c].pending;
+                open[c] = path;
                 q.push_back(c);
             }
         }
@@ -518,6 +527,25 @@ mod tests {
         // Partial match cut off at EOF: 10 -> 20 -> finalize (must refund to exact 0.0!)
         let total_eof_partial = pd1 + pd2 + cg.finalize(p2);
         assert!(total_eof_partial.abs() < 1e-5, "expected 0.0 at EOF, got {total_eof_partial}");
+    }
+
+    /// A phrase inside a longer one keeps its bonus when the longer one is abandoned; no token is counted twice.
+    #[test]
+    fn phrase_inside_an_abandoned_longer_one() {
+        let cg = ContextGraph::from_token_seqs(&[vec![10, 20, 30, 40], vec![20, 30], vec![20, 30, 50]], 64, 1.0);
+        let total = |seq: &[u32]| {
+            let (s, sum) = seq.iter().fold((0, 0.0), |(s, sum), &id| {
+                let (n, d) = cg.step(s, id);
+                (n, sum + d)
+            });
+            sum + cg.finalize(s)
+        };
+        assert_eq!(total(&[5, 20, 30, 9]), 2.0);
+        assert_eq!(total(&[10, 20, 30, 9]), 2.0);
+        assert_eq!(total(&[10, 20, 30]), 2.0);
+        assert_eq!(total(&[10, 20, 30, 40]), 4.0);
+        assert_eq!(total(&[10, 20, 30, 50]), 3.0);
+        assert_eq!(total(&[10, 20, 9]), 0.0);
     }
 
     #[test]
