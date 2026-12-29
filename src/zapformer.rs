@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use crate::compat::{F32Ext, F64Ext};
 use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, gemm_attn_qk, gemm_attn_wv, ln, map, sigmoid, sigmoid_inplace};
-use crate::model::{Data, R, SHAPE, Tensors};
+use crate::model::{Data, R, SHAPE, Tensors, dim_prod};
 use crate::pool::{any, copy, give, zeros};
 
 const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions
@@ -231,7 +231,7 @@ impl ZapEmbed {
     fn load(w: &mut Tensors, d0: usize) -> R<Self> {
         let (od, odata) = w.take("encoder_embed.out.weight")?;
         let ok = FW * C3;
-        if od.first() != Some(&d0) || od[1..].iter().product::<usize>() != ok {
+        if od.first() != Some(&d0) || dim_prod(&od[1..]) != Some(ok) {
             return Err(SHAPE);
         }
         let perm = |p: usize| (p % C3) * FW + p / C3;
@@ -767,7 +767,7 @@ impl ZapEncoder {
             let full_dim = d0.checked_mul(ds).ok_or(SHAPE)?;
             // Load proj.weight once as f32 (or dequantized) and pack BOTH proj and proj_t
             let (pd_dims, pdata) = w.take(&crate::compat::cat2(&base, ".proj.weight"))?;
-            if pd_dims.first() != Some(&dim) || pd_dims[1..].iter().product::<usize>() != full_dim {
+            if pd_dims.first() != Some(&dim) || dim_prod(&pd_dims[1..]) != Some(full_dim) {
                 return Err(SHAPE);
             }
             let (proj, proj_t) = match pdata {
