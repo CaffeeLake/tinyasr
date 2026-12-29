@@ -1344,6 +1344,7 @@ pub struct Model {
     pub left: usize,
     pub chunk: usize,
     pub pieces: Vec<String>,
+    blocks: (u32, u32), // token ids: how many are shared by all languages, then how many each language has of its own
     /// The languages, in the model's order (its lang_embed rows and output blocks).
     pub langs: Vec<LangInfo>,
     /// VAD speech hysteresis thresholds: speech starts above `vad_on` and ends at or below `vad_off` (TZF7: "vad_on" /
@@ -1785,6 +1786,7 @@ impl Model {
             left,
             chunk,
             pieces: core::mem::take(&mut w.pieces),
+            blocks: (shared, size),
             langs,
             vad_on,
             vad_off,
@@ -2123,14 +2125,21 @@ impl Model {
 
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
     pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
-        let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+        crate::context::ContextGraph::from_sources(&self.pieces, &self.spelling(lang)?, sources, score)
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
+        crate::context::ContextGraph::from_phrases(&self.pieces, &self.spelling(lang)?, phrases, score)
+    }
+
+    /// The token ids a language spells words in: its own block (with the shared one), and all it may write for what that
+    /// cannot (a Latin word in Russian). Spanish has most English pieces twice and never writes the English block's.
+    fn spelling(&self, lang: usize) -> Option<[Vec<u32>; 2]> {
         let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+        let (shared, size) = self.blocks;
+        let own = ids.iter().copied().filter(|&id| id < shared || id >= shared + lang as u32 * size).collect();
+        Some([own, ids.clone()])
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
