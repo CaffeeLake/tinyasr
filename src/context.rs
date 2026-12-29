@@ -48,7 +48,9 @@ impl ContextGraph {
     }
 
     /// Build a context graph from explicit phrases using `pieces` and `allowed_ids`.
-    /// Returns `None` if none of the phrases encode into >= 2 valid tokens.
+    /// Unlike [`Self::from_sources`], explicit phrases that encode to a single BPE token
+    /// (short acronyms, proper nouns, fillers) are kept: the caller named them on purpose.
+    /// Returns `None` if none of the phrases encode into 1..=12 valid tokens.
     pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
@@ -71,7 +73,7 @@ impl ContextGraph {
             }
             for v in variants {
                 if let Some(ids) = bpe.encode_phrase(&v) {
-                    if ids.len() >= 2 && ids.len() <= 12 && !seqs.contains(&ids) {
+                    if !ids.is_empty() && ids.len() <= 12 && !seqs.contains(&ids) {
                         seqs.push(ids);
                     }
                 }
@@ -545,6 +547,50 @@ mod tests {
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("channel")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("official")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("video")), "should drop common word: {extracted:?}");
+    }
+
+    #[test]
+    fn from_phrases_keeps_single_token_hotwords() {
+        // Explicit hotwords that encode to one BPE token ("um" here) must not be
+        // silently dropped: the caller asked for them by name.
+        let pieces: Vec<String> = vec!["<blk>", "▁um", "▁okay", "▁the", "▁channel"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &["um"], 1.5)
+            .expect("single-token hotword should build a graph");
+        let (s1, d1) = cg.step(0, 1); // "▁um"
+        let (s2, d2) = cg.step(s1, 99); // next, unrelated token
+        assert!((d1 - 1.5).abs() < 1e-5, "bonus paid on the token itself, got {d1}");
+        assert!(d2.abs() < 1e-5 && cg.finalize(s2).abs() < 1e-5, "no refund after a complete match");
+
+        // A single-token phrase that is a prefix of a longer one: completing the
+        // short phrase pays once, completing the long one pays per token.
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &["um", "um okay"], 1.5).unwrap();
+        let (s1, d1) = cg.step(0, 1);
+        let (s2, d2) = cg.step(s1, 2); // "▁okay"
+        assert!((d1 + d2 - 3.0).abs() < 1e-5, "um okay should pay 2 x 1.5, got {}", d1 + d2);
+        let (_, d3) = cg.step(s2, 99);
+        assert!(d3.abs() < 1e-5, "no refund after a complete match, got {d3}");
+
+        // Multi-token phrases keep working as before.
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &["the channel"], 1.5).unwrap();
+        let (s1, d1) = cg.step(0, 3); // "▁the"
+        let (_, d2) = cg.step(s1, 4); // "▁channel"
+        assert!((d1 + d2 - 3.0).abs() < 1e-5, "the channel should pay 2 x 1.5, got {}", d1 + d2);
+    }
+
+    #[test]
+    fn from_sources_still_drops_common_single_token_words() {
+        // Raw-text biasing keeps its stopword filter; only explicit phrases are exempt.
+        let pieces: Vec<String> = vec!["<blk>", "▁um", "▁the", "▁channel"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        assert!(ContextGraph::from_sources(&pieces, &allowed, &[("um the channel", 1.0)], 1.5).is_none());
     }
 
     #[test]
