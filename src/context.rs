@@ -69,6 +69,10 @@ impl ContextGraph {
             if titled != trimmed && titled != lower {
                 variants.push(titled);
             }
+            // a capital inside a word (YouTube) is there on purpose
+            if trimmed.split_whitespace().any(|w| ortho_flags(w, false).1) {
+                variants.truncate(1);
+            }
             for v in variants {
                 if let Some(ids) = bpe.encode_phrase(&v) {
                     if ids.len() >= 2 && ids.len() <= 12 && !seqs.contains(&ids) {
@@ -520,6 +524,22 @@ mod tests {
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("channel")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("official")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("video")), "should drop common word: {extracted:?}");
+    }
+
+    #[test]
+    fn a_name_with_a_capital_inside_is_biased_only_as_given() {
+        let pieces = ["<blk>", "▁", "Y", "y", "o", "u", "T", "t", "b", "e"].map(String::from);
+        let bonus = |phrase: &str, word: &str| {
+            let cg = ContextGraph::from_phrases(&pieces, &[(1..10).collect()], &[phrase], 1.0).unwrap();
+            let ids = BpeEncoder::new(&pieces, &[(1..10).collect()]).encode_word(word).unwrap();
+            let (state, sum) = ids.iter().fold((0, 0.0), |(state, sum), &id| {
+                let (next, d) = cg.step(state, id);
+                (next, sum + d)
+            });
+            sum + cg.finalize(state)
+        };
+        assert_eq!(["YouTube", "Youtube", "youtube"].map(|w| bonus("YouTube", w)), [8.0, 0.0, 0.0]);
+        assert_eq!(["YouTube", "Youtube", "youtube"].map(|w| bonus("youtube", w)), [0.0, 8.0, 8.0]);
     }
 
     #[test]
