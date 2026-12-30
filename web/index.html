@@ -679,6 +679,8 @@ $("mic").onclick = async () => {
   try {
     if (!loaded[MODELS[mi].file]) status("Downloading the model…");
     await getModel(mi);
+  } catch (err) { busy(false); status("Could not load the model: " + esc(err.message)); return; }
+  try {
     recAudio = [];
     newPara();  // a new recording, a new paragraph
     const rec = { lang: startLang, file: MODELS[mi].file, step: 0, busy: false, done: false, para: paras[paras.length - 1] };
@@ -868,7 +870,7 @@ async function transcribeFile(f) {
     } else await getModel(mi);
     status("Transcribing…");
     worker.postMessage({ type: "file", file, x, lang: code(file, L) }, [x.buffer]);
-  } catch (err) { busy(false); status("Could not transcribe the file: " + esc(err.message)); }
+  } catch (err) { busy(false); $("file").value = ""; status("Could not transcribe the file: " + esc(err.message)); }
 }
 $("file").onchange = () => $("file").files[0] && transcribeFile($("file").files[0]);
 document.addEventListener("dragover", ev => ev.preventDefault());
