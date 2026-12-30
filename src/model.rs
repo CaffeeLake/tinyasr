@@ -2130,7 +2130,9 @@ impl Model {
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
         let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+        let code = &self.langs.get(lang)?.code;
+        let mandarin = code.eq_ignore_ascii_case("zh-Hans") || code.eq_ignore_ascii_case("zh");
+        crate::context::ContextGraph::explicit(&self.pieces, ids, phrases, score, mandarin)
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the

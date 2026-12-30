@@ -50,8 +50,15 @@ impl ContextGraph {
     /// Build a context graph from explicit phrases using `pieces` and `allowed_ids`.
     /// Returns `None` if none of the phrases encode into >= 2 valid tokens.
     pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
+        Self::explicit(pieces, allowed_ids, phrases, score, false)
+    }
+
+    pub(crate) fn explicit(
+        pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32, mandarin: bool,
+    ) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
-        let bpe = BpeEncoder::new(pieces, allowed_ids);
+        let mut bpe = BpeEncoder::new(pieces, allowed_ids);
+        bpe.mandarin = mandarin;
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
             let trimmed = raw.trim();
@@ -229,6 +236,7 @@ struct BpeEncoder<'a> {
     pieces: &'a [String],
     allowed: Vec<u32>,
     vocab_size: usize,
+    mandarin: bool,
 }
 
 impl<'a> BpeEncoder<'a> {
@@ -244,17 +252,20 @@ impl<'a> BpeEncoder<'a> {
             .collect();
         allowed.sort_unstable();
         allowed.dedup();
-        BpeEncoder { pieces, allowed, vocab_size: pieces.len().max(1) }
+        BpeEncoder { pieces, allowed, vocab_size: pieces.len().max(1), mandarin: false }
     }
 
-    /// Encode a single word (prepends SentencePiece `▁`) using DP to find the minimum-piece,
+    /// Encode a single word using DP to find the minimum-piece,
     /// highest-frequency segmentation. Returns `None` if any byte cannot be covered.
     fn encode_word(&self, word: &str) -> Option<Vec<u32>> {
         if word.is_empty() {
             return None;
         }
         let mut s = String::with_capacity(word.len() + 3);
-        s.push('▁');
+        // Explicit Mandarin phrases can occur mid-sentence without a word boundary.
+        if !self.mandarin || !word.chars().all(|c| ('一'..='鿿').contains(&c)) {
+            s.push('▁');
+        }
         s.push_str(word);
         let n = s.len();
         // dp[i] = (piece_count, piece_id_sum, prev_byte_pos, piece_id)
@@ -494,6 +505,22 @@ fn title_case(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mandarin_explicit_han_without_a_boundary() {
+        let pieces = ["<blk>", "▁", "林", "岚", "▁go", "2"].map(String::from);
+        let ids = [1, 2, 3, 4, 5];
+        let mut enc = BpeEncoder::new(&pieces, &ids);
+        assert_eq!(enc.encode_word("林岚"), Some(vec![1, 2, 3]));
+        enc.mandarin = true;
+        assert_eq!(enc.encode_word("林岚"), Some(vec![2, 3]));
+        assert_eq!(enc.encode_word("go"), Some(vec![4]));
+        assert_eq!(enc.encode_word("林2"), Some(vec![1, 2, 5]));
+        let graph = ContextGraph::explicit(&pieces, &ids, &["林岚"], 1.0, true).unwrap();
+        let (state, first) = graph.step(0, 2);
+        let (end, second) = graph.step(state, 3);
+        assert_eq!(first + second + graph.finalize(end), 2.0);
+    }
 
     #[test]
     fn aho_corasick_complete_and_partial_refund() {
