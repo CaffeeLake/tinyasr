@@ -59,6 +59,7 @@ pub struct Session<'m> {
     aud0: i64,         // sample of aud[0]
     pos: i64,          // samples received (whole frames)
     open0: i64,
+    unit_cut: bool,
     open: Vec<W>,
     sure: Vec<W>, // the words of `open` that the re-decode before it wrote too
     heard: usize, // frames of speech the last re-decode that wrote words had
@@ -111,6 +112,7 @@ impl<'m> Session<'m> {
             aud0: 0,
             pos: 0,
             open0: 0,
+            unit_cut: false,
             open: Vec::new(),
             sure: Vec::new(),
             heard: 0,
@@ -379,7 +381,10 @@ impl<'m> Session<'m> {
         self.gap = mult * secs * SR as f64;
         // output frames are 40 ms = one input frame: back to the original timeline
         let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
-        let all = words(&self.m.asr.pieces, &tk, 0.0);
+        // A forced cut inside a word leaves part of it in the left context.
+        // Filter by emission frame before grouping or the whole new phrase can disappear.
+        let tk = if self.unit_cut { after_cut(&tk, self.open0) } else { &tk };
+        let all = words(&self.m.asr.pieces, tk, 0.0);
         let prev = core::mem::take(&mut self.open);
         // the left context's own words are dropped
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
@@ -407,6 +412,19 @@ impl<'m> Session<'m> {
         self.full_at = b * FR;
         self.full_dirty = false;
         self.ntok = self.stoks.len();
+        // A single unspaced word offers no inter-word pause. Only split
+        // between timed output units confirmed by both full passes.
+        let mode = self.m.asr.langs[self.lang].units;
+        if !final_pass && self.dec_len > CAP && self.open.len() == 1 && mode != crate::model::Units::Word {
+            let current = units(self.open.clone(), mode);
+            let previous = units(prev, mode);
+            if let Some((n, cut)) = unit_pause(&current, &previous, self.open0, self.full_at) {
+                self.open = current;
+                self.freeze(n, cut, CTX);
+                self.unit_cut = true;
+                return;
+            }
+        }
         self.commit(false);
     }
 
@@ -434,6 +452,7 @@ impl<'m> Session<'m> {
         let b = (cut as f64 / FR as f64).round() as i64 * FR;
         self.open.drain(..n);
         self.open0 = b;
+        self.unit_cut &= ctx != 0;
         self.ctx_len = ctx;
         self.trim();
     }
@@ -485,6 +504,7 @@ impl<'m> Session<'m> {
             // nothing said (a noise the VAD took for speech): done with this audio, as in file mode; left in the open
             // region, it would be decoded again with the next sentence, and the model writes words on it
             self.open0 = self.pos - FR;
+            self.unit_cut = false;
             self.ctx_len = 0;
             self.trim();
             return;
@@ -657,6 +677,35 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
     (x, keep.into_iter().map(|k| a + k as i64).collect())
 }
 
+fn after_cut(tokens: &[Token], cut: i64) -> &[Token] {
+    &tokens[tokens.partition_point(|t| (t.frame as i64) * FR < cut)..]
+}
+
+/// Choose the widest gap common to both passes. Match the units on
+/// both sides, allowing the timing to move but never across the cut.
+/// A token shared by several units has no internal gap.
+fn unit_pause(now: &[W], prev: &[W], start: i64, end: i64) -> Option<(usize, i64)> {
+    let frame = |t: f64| (t * SR as f64 / FR as f64).round() as i64;
+    let mut best = None;
+    let mut longest = PAUSE - 1;
+    for (i, pair) in now.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        if frame(b.t) - frame(a.te) <= longest || b.t + SURE > end as f64 / SR as f64 {
+            continue;
+        }
+        for old in prev.windows(2) {
+            let left = frame(a.te.max(old[0].te));
+            let right = frame(b.t.min(old[1].t));
+            let cut = ((left + right + 1) / 2) * FR;
+            if right - left > longest && cut >= start + CTX && a.w == old[0].w && b.w == old[1].w {
+                longest = right - left;
+                best = Some((i + 1, cut));
+            }
+        }
+    }
+    best
+}
+
 /// Index j of the longest gap between word j and j + 1.
 pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     let mut best = None;
@@ -688,6 +737,54 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    #[test]
+    fn cap_inside_one_unspaced_word() {
+        let pieces = ["今天", "，", "ASR", "2", "版", "。"].map(String::from);
+        let tokens = [0, 1, 2, 3, 4, 5].map(|id| Token { id, frame: [220, 230, 280, 290, 300, 301][id as usize], logp: 0.0 });
+        let ws = words(&pieces, &tokens, 0.0);
+        assert_eq!(ws.len(), 1);
+        assert_eq!(longest_pause(&ws), None);
+        assert_eq!(unit_pause(&ws, &ws, 0, CAP + FR), None);
+        let chars = units(ws, crate::model::Units::Char);
+        let (n, cut) = unit_pause(&chars, &chars, 0, CAP + FR).unwrap();
+        assert_eq!((n, cut), (2, 255 * FR));
+        // The committed prefix is still in the next pass's left context.
+        let suffix = words(&pieces, after_cut(&tokens, cut), 0.0);
+        let prefix: String = chars[..n].iter().map(|c| c.w.as_str()).collect();
+        assert_eq!(prefix, "今天，");
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].w, "ASR2版。");
+    }
+
+    #[test]
+    fn cap_needs_a_common_gap_and_confirmed_neighbors() {
+        let at = |frame: i64, text: &str| {
+            let t = frame as f64 * FR as f64 / SR as f64;
+            W { t, te: t, w: text.into(), ..W::default() }
+        };
+        let now = [at(220, "甲"), at(240, "乙")];
+        let pause = |prev: &[W]| unit_pause(&now, prev, 0, CAP + FR);
+        assert_eq!(pause(&[]), None);
+        assert_eq!(pause(&[at(220, "甲"), at(240, "丙")]), None);
+        assert_eq!(pause(&[at(240, "甲"), at(240, "乙")]), None);
+        assert_eq!(pause(&[at(235, "甲"), at(245, "乙")]), None);
+        assert_eq!(pause(&[at(224, "甲"), at(238, "乙")]), Some((1, 231 * FR)));
+        assert_eq!(unit_pause(&now, &now, 0, 250 * FR), None);
+        assert_eq!(unit_pause(&now, &now, 210 * FR, CAP + FR), None);
+        let tokens = [230, 231, 231].map(|frame| Token { id: 0, frame, logp: 0.0 });
+        assert_eq!(after_cut(&tokens, 231 * FR).len(), 2);
+    }
+
+    #[test]
+    fn cap_keeps_syllables_and_shared_tokens_intact() {
+        let pieces = ["កា", "ខា", "គា"].map(String::from);
+        let tokens = [0, 1, 2].map(|id| Token { id, frame: if id < 2 { 200 } else { 250 }, logp: 0.0 });
+        let syllables = units(words(&pieces, &tokens, 0.0), crate::model::Units::Khmer);
+        assert_eq!(syllables.len(), 3);
+        assert_eq!(unit_pause(&syllables, &syllables, 0, CAP + FR), Some((2, 225 * FR)));
+        assert_eq!(unit_pause(&syllables[..2], &syllables[..2], 0, CAP + FR), None);
+    }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.
