@@ -385,9 +385,10 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
   ja: MODELS.findIndex(m => m.file === "ja.tzf"),
   he: MODELS.findIndex(m => m.file === "he.tzf"),
   kk: MODELS.findIndex(m => m.file === "kk-ky.tzf"), ky: MODELS.findIndex(m => m.file === "kk-ky.tzf"),
-  gu: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), bn: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
+  gu: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   pa: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), si: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   or: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), as: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
+  bn: MODELS.findIndex(m => m.file === "bn.tzf"),
   ta: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"), te: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"),
   kn: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"), ml: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"),
   hu: MODELS.findIndex(m => m.file === "hu-fi-et.tzf"), fi: MODELS.findIndex(m => m.file === "hu-fi-et.tzf"),
@@ -397,10 +398,15 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
   ka: MODELS.findIndex(m => m.file === "ka-hy.tzf"), hy: MODELS.findIndex(m => m.file === "ka-hy.tzf"),
   lt: MODELS.findIndex(m => m.file === "lt-lv.tzf"), lv: MODELS.findIndex(m => m.file === "lt-lv.tzf"),
   kmr: MODELS.findIndex(m => m.file === "ku.tzf"), ckb: MODELS.findIndex(m => m.file === "ku.tzf"), ku: MODELS.findIndex(m => m.file === "ku.tzf"),
+  "ku-Kurmanji": MODELS.findIndex(m => m.file === "ku.tzf"), "ku-Sorani": MODELS.findIndex(m => m.file === "ku.tzf"),
   tt: MODELS.findIndex(m => m.file === "tt-ba.tzf"), ba: MODELS.findIndex(m => m.file === "tt-ba.tzf"),
   mn: MODELS.findIndex(m => m.file === "mn.tzf"),
   tg: MODELS.findIndex(m => m.file === "tg.tzf"),
-  tk: MODELS.findIndex(m => m.file === "tk.tzf") };
+  tk: MODELS.findIndex(m => m.file === "tk.tzf"),
+  th: MODELS.findIndex(m => m.file === "th-lo.tzf"), lo: MODELS.findIndex(m => m.file === "th-lo.tzf"),
+  my: MODELS.findIndex(m => m.file === "my.tzf"),
+  yue: MODELS.findIndex(m => m.file === "yue.tzf"),
+  am: MODELS.findIndex(m => m.file === "am.tzf"), be: MODELS.findIndex(m => m.file === "be.tzf") };
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];
