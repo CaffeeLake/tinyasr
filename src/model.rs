@@ -2442,8 +2442,10 @@ impl Model {
         Some(self.encode_full(&feats, t, lang))
     }
 
-    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
+    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1 (with `ctx`, a beam
+    /// of 2).
     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
+        let beam = search_width(beam, ctx.is_some());
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
@@ -2526,6 +2528,12 @@ impl Model {
         Stream::new(self, lang)
     }
 
+}
+
+/// The beam width to search with: 1 is greedy, which keeps one hypothesis, so a context phrase can't win over it. With
+/// phrases the narrowest beam runs instead.
+fn search_width(beam: usize, phrases: bool) -> usize {
+    if phrases { beam.max(2) } else { beam }
 }
 
 /// Whether a beam search wrote less than half the tokens greedy did.
@@ -2761,6 +2769,12 @@ mod tests {
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    }
+
+    #[test]
+    fn phrases_need_a_beam() {
+        assert_eq!([0, 1, 2, 4].map(|b| search_width(b, true)), [2, 2, 2, 4]);
+        assert_eq!([0, 1, 2, 4].map(|b| search_width(b, false)), [0, 1, 2, 4]);
     }
 
     #[test]

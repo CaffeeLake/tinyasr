@@ -373,9 +373,10 @@ impl<'m> Session<'m> {
         }
         let t0 = self.now();
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
-        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
-        let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
+        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1) without context biasing (it needs a beam),
+        // while sentence-end / finish use opt.beam
+        let (beam, ctx) = if self.opt.low_cpu && !final_pass { (1, None) } else { (self.opt.beam, self.ctx_graph.as_ref()) };
+        let tk = self.m.asr.full(&x, self.lang, beam, true, ctx);
         let secs = match (t0, self.now()) {
             (Some(a), Some(b)) => b - a,
             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
