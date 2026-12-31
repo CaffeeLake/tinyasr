@@ -7,6 +7,7 @@
 //! 3. Compiles the top phrases into a compact Aho-Corasick automaton over BPE token IDs with exact partial-match
 //!    refund on failure fallback (Icefall / Sherpa-ONNX ContextGraph semantics).
 
+use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -38,23 +39,28 @@ pub struct ContextGraph {
 impl ContextGraph {
     /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `allowed_ids`.
     /// Returns `None` if no biasable phrases are extracted.
-    pub fn from_sources(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], score: f32) -> Option<Self> {
-        let phrases = extract_phrases(pieces, allowed_ids, sources, MAX_PHRASES);
+    pub fn from_sources(
+        pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], score: f32, lang: &str,
+    ) -> Option<Self> {
+        let phrases = extract_phrases(pieces, allowed_ids, sources, MAX_PHRASES, lang);
         if phrases.is_empty() {
             return None;
         }
         let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
-        Self::from_phrases(pieces, allowed_ids, &refs, score)
+        Self::from_phrases(pieces, allowed_ids, &refs, score, lang)
     }
 
     /// Build a context graph from explicit phrases using `pieces` and `allowed_ids`.
     /// Returns `None` if none of the phrases encode into >= 2 valid tokens.
-    pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
+    pub fn from_phrases(
+        pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32, lang: &str,
+    ) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
-            let trimmed = raw.trim();
+            let hint = normalize_hint(raw, lang);
+            let trimmed = hint.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -317,7 +323,9 @@ impl<'a> BpeEncoder<'a> {
 ///
 /// Drops common words that encode to a single BPE token (meaning the model already knows them well),
 /// URLs, emails, pure numbers, short (<3 char) tokens, and unpronounceable strings.
-pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], max_phrases: usize) -> Vec<String> {
+pub fn extract_phrases(
+    pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], max_phrases: usize, lang: &str,
+) -> Vec<String> {
     if max_phrases == 0 || sources.is_empty() || pieces.is_empty() {
         return Vec::new();
     }
@@ -345,9 +353,10 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
 
         for raw in text.split_whitespace() {
             let ends_sent = raw.ends_with(['.', '!', '?', '…', '\n']);
-            let cleaned = clean_token(raw);
+            let hint = normalize_hint(clean_token(raw), lang);
+            let cleaned = hint.as_ref();
             let char_len = cleaned.chars().count();
-            if char_len < 3 || char_len > 32 || !is_pronounceable(cleaned) {
+            if char_len < 3 || char_len > 32 || !is_pronounceable(cleaned, lang) {
                 prev_sent_end = ends_sent;
                 prev_title_word = None;
                 continue;
@@ -410,15 +419,30 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
     best.into_iter().map(|(_, display, _)| display).collect()
 }
 
+// Match the Persian vocabulary even when a hint was typed with an Arabic keyboard.
+fn normalize_hint<'a>(s: &'a str, lang: &str) -> Cow<'a, str> {
+    let fold = |c| match c {
+        'ي' => Some('ی'),
+        'ك' => Some('ک'),
+        'ـ' | '\u{064b}'..='\u{0652}' => None,
+        _ => Some(c),
+    };
+    if lang == "fa" && s.chars().any(|c| fold(c) != Some(c)) {
+        Cow::Owned(s.chars().filter_map(fold).collect())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 fn clean_token(raw: &str) -> &str {
     let s = raw.trim_start_matches(|c: char| matches!(c, '@' | '#' | '(' | '[' | '{' | '"' | '\'' | '«' | '“' | '—' | '–' | '-'));
     s.trim_end_matches(|c: char| !c.is_alphanumeric())
 }
 
-fn is_pronounceable(s: &str) -> bool {
+fn is_pronounceable(s: &str, lang: &str) -> bool {
     let mut letters = 0usize;
     let mut digits = 0usize;
-    for c in s.chars() {
+    for (i, c) in s.char_indices() {
         if c == '_' || c == '/' || c == '=' || c == '\\' {
             return false;
         }
@@ -426,6 +450,11 @@ fn is_pronounceable(s: &str) -> bool {
             letters += 1;
         } else if c.is_numeric() {
             digits += 1;
+        } else if lang == "fa" && c == '\u{200c}' {
+            // Keep the half-space between letters for Persian BPE.
+            if !s[..i].ends_with(char::is_alphabetic) || !s[i + c.len_utf8()..].starts_with(char::is_alphabetic) {
+                return false;
+            }
         } else if !matches!(c, '-' | '\'' | '’') {
             return false;
         }
@@ -539,12 +568,33 @@ mod tests {
                 ("hello the official channel video about Zapformer https://t.me/test добрый", 1.0),
             ],
             10,
+            "en",
         );
         assert!(extracted.iter().any(|w| w.eq_ignore_ascii_case("TinyASR")), "got {extracted:?}");
         assert!(extracted.iter().any(|w| w.eq_ignore_ascii_case("Zapformer")), "got {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("channel")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("official")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("video")), "should drop common word: {extracted:?}");
+    }
+
+    #[test]
+    fn persian_hints_match_the_model_spelling() {
+        let pieces = ["<blk>", "▁کتاب", "\u{200c}ها", "▁کیش", "▁كي", "ش"].map(String::from);
+        let ids = [1, 2, 3, 4, 5];
+        let books = "كِتـاب\u{200c}ها";
+        let raw = ContextGraph::from_sources(&pieces, &ids, &[(books, 2.0)], 1.0, "fa").unwrap();
+        let explicit = ContextGraph::from_phrases(&pieces, &ids, &[books], 1.0, "fa").unwrap();
+        for graph in [raw, explicit] {
+            let (state, first) = graph.step(0, 1);
+            assert_eq!(first + graph.delta(state, 2), 2.0);
+        }
+        assert!(!is_pronounceable("کتاب\u{200c}\u{200c}ها", "fa"));
+
+        // The normalized single-piece word is still filtered. Arabic keeps its own letters.
+        assert!(ContextGraph::from_sources(&pieces, &ids, &[("كيش", 2.0)], 1.0, "fa").is_none());
+        let ar = ContextGraph::from_phrases(&pieces, &ids, &["كيش"], 1.0, "ar").unwrap();
+        assert_eq!(ar.delta(0, 4), 1.0);
+        assert!(ContextGraph::from_sources(&pieces, &ids, &[("کتاب\u{200c}ها", 2.0)], 1.0, "ar").is_none());
     }
 
     #[test]
@@ -568,11 +618,11 @@ mod tests {
             "a_b_c 1234567890 ---...!!!",
         ];
         for s in nasty {
-            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, 2.0), (s, 1.0)], f32::NAN);
-            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, -1.0)], f32::INFINITY);
-            let _ = ContextGraph::from_phrases(&pieces, &allowed, &[s], 0.0);
+            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, 2.0), (s, 1.0)], f32::NAN, "ru");
+            let _ = ContextGraph::from_sources(&pieces, &allowed, &[(s, -1.0)], f32::INFINITY, "ru");
+            let _ = ContextGraph::from_phrases(&pieces, &allowed, &[s], 0.0, "ru");
         }
-        if let Some(cg) = ContextGraph::from_phrases(&pieces, &allowed, &["добрый"], 1.5) {
+        if let Some(cg) = ContextGraph::from_phrases(&pieces, &allowed, &["добрый"], 1.5, "ru") {
             // Out-of-bounds state and token IDs must never panic.
             let _ = cg.step(u16::MAX, u32::MAX);
             let _ = cg.delta(u16::MAX, u32::MAX);
