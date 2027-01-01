@@ -185,16 +185,21 @@ impl<'m> Session<'m> {
         m.with_threads(|| self.push_here(x))
     }
 
-    fn push_here(&mut self, x: &[f32]) -> Vec<Event> {
+    fn push_here(&mut self, mut x: &[f32]) -> Vec<Event> {
         if self.finished {
             return Vec::new();
         }
-        self.pending.extend_from_slice(x);
-        let n = self.pending.len() / FR as usize * FR as usize;
-        let frames: Vec<f32> = self.pending.drain(..n).collect();
-        for f in frames.chunks_exact(FR as usize) {
-            self.frame(f);
+        // a frame at a time: a large push is not copied whole
+        while self.pending.len() + x.len() >= FR as usize {
+            let (a, b) = x.split_at(FR as usize - self.pending.len());
+            let mut f = core::mem::take(&mut self.pending);
+            f.extend_from_slice(a);
+            self.frame(&f);
+            f.clear();
+            self.pending = f;
+            x = b;
         }
+        self.pending.extend_from_slice(x);
         core::mem::take(&mut self.ev)
     }
 
@@ -250,7 +255,8 @@ impl<'m> Session<'m> {
         // the given texts (capitals) on the words; Khmer words cut into timed syllables, Chinese into characters
         let mut ws: Vec<W> = ws.iter().zip(texts).map(|(w, text)| W { w: text, ..w.clone() }).collect();
         ws = units(ws, self.m.asr.langs[self.lang].units);
-        let sp = spans(&ws, from, |f| usize::try_from(f - f0).ok().and_then(|i| self.vf.get(i).copied()));
+        // a word may stay on screen longer than its audio is kept: the frames dropped were quiet
+        let sp = spans(&ws, from, |f| if f < f0 { Some(false) } else { self.vf.get((f - f0) as usize).copied() });
         ws.into_iter().zip(sp).map(|(w, (start, end))| Word { text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
     }
 
@@ -274,14 +280,19 @@ impl<'m> Session<'m> {
         &self.aud[lo..hi]
     }
 
+    /// Drop the first k frames of the kept buffer.
+    fn drop_front(&mut self, k: usize) {
+        self.aud.drain(..k * FR as usize);
+        self.vf.drain(..k.min(self.vf.len()));
+        self.aud0 += k as i64 * FR;
+    }
+
     /// Keep only the audio a re-decode can still need (open region + left context).
     fn trim(&mut self) {
         let keep = (self.open0 - CTX).max(0);
         let k = ((keep - self.aud0) / FR).max(0) as usize;
         let k = k.min(self.aud.len() / FR as usize);
-        self.aud.drain(..k * FR as usize);
-        self.vf.drain(..k.min(self.vf.len()));
-        self.aud0 += k as i64 * FR;
+        self.drop_front(k);
         // stream tokens before that too, up to a word start (the words after it come out the same)
         let first = |t: &Token| t.frame as i64 * FR >= keep;
         let word = |t: &Token| self.m.asr.pieces.get(t.id as usize).is_some_and(|p| p.starts_with('▁'));
@@ -516,6 +527,11 @@ impl<'m> Session<'m> {
         self.freeze(self.open.len(), self.pos - FR, 0);
     }
 
+    /// The most audio the end-of-turn head reads.
+    fn eou_win(&self) -> i64 {
+        if self.opt.low_cpu { 10 * SR } else { 30 * SR }
+    }
+
     /// End of audio with the last sentence open: if it ends with no mark or a plain full stop, the end-of-turn head
     /// (on the turn with at least 0.24 s of silence after it, as it hears a pause) decides: the speaker had finished,
     /// a full stop (kept, or added); they were cut off mid-thought, "..." (the model writes a full stop on cut-off
@@ -525,8 +541,7 @@ impl<'m> Session<'m> {
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
             return;
         }
-        let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
-        let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+        let from = self.aud0.max(self.turn0).max(self.pos - self.eou_win());
         let mut turn = self.audio(from, self.pos).to_vec();
         turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
         let Some(p) = self.m.eou(&turn, self.lang) else { return };
@@ -578,9 +593,8 @@ impl<'m> Session<'m> {
             let q = self.quiet + 1;
             self.quiet = q; // end_sentence reads where the pause began
             let head = self.m.asr.has_head();
-            let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
             if head && !self.opt.low_cpu && q == 6 {
-                let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+                let from = self.aud0.max(self.turn0).max(self.pos - self.eou_win());
                 if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
                     self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
                     if p > 0.5 {
@@ -594,7 +608,7 @@ impl<'m> Session<'m> {
                 // in low_cpu mode this is the single EOU check per pause, and its time counts toward `self.gap`
                 let mut end = self.eou;
                 if !end {
-                    let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+                    let from = self.aud0.max(self.turn0).max(self.pos - self.eou_win());
                     let t0 = if self.opt.low_cpu { self.now() } else { None };
                     let x = self.audio(from, self.pos);
                     if let Some(p) = self.m.eou(x, self.lang) {
@@ -618,6 +632,10 @@ impl<'m> Session<'m> {
                 self.end_sentence();
             }
             self.quiet = q - 1;
+        } else if self.aud.len() as i64 > self.eou_win() + 5 * SR {
+            // nobody speaks: keep what the end-of-turn head can read (dropped 5 s at a time, since each drop moves all
+            // the rest)
+            self.drop_front(self.aud.len() / FR as usize - (self.eou_win() / FR) as usize);
         }
         self.quiet = if voiced { 0 } else { self.quiet + 1 };
         self.vf.push(voiced);
@@ -856,5 +874,48 @@ mod tests {
     fn does_not_reintroduce_recent_frozen_word() {
         let frozen = vec![(5.0, norm("Am"))];
         assert!(!keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen));
+    }
+
+    /// Minutes of low noise with nobody speaking do not pile up in memory, in small pushes or a large one, also after
+    /// the stream wrote a word there, which stays on screen at its time (needs en-ru-uk.tzf, unpacked, and
+    /// silero_vad.onnx in models/; skipped without them).
+    #[test]
+    fn quiet_is_dropped() {
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/models"));
+        let Ok(m) = Models::load_file(dir.join("en-ru-uk.tzf"), dir.join("silero_vad.onnx")) else { return };
+        let id = |start| m.asr.pieces.iter().position(|p| p.starts_with('▁') == start && p.chars().all(|c| c == '▁' || c.is_alphabetic()) && p.len() > 5).unwrap() as u32;
+        let mut r = 1u32;
+        let mut noise = |secs: i64| -> Vec<f32> {
+            // white, at about -60 dBFS
+            (0..secs * SR).map(|_| {
+                r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((r >> 16) as f32 / 32768.0 - 1.0) * 0.0017
+            }).collect()
+        };
+        for (low_cpu, win) in [(false, 30), (true, 10)] {
+            let mut s = Session::new(&m, "en", Options { low_cpu, clock: Some(alloc::boxed::Box::new(|| 0.0)), ..Options::default() }).unwrap();
+            let (mut all, mut at) = (Vec::new(), None);
+            for push in [1; 90].into_iter().chain([60]) {
+                let x = noise(push);
+                let (a, b) = x.split_at(1000); // not whole frames
+                s.push(a);
+                s.push(b);
+                all.extend(x);
+                let (kept, sec) = (s.aud.len() as i64, s.pos / SR);
+                assert!(kept >= win.min(sec) * SR && kept <= (win + 5) * SR, "{} s kept after {sec} s", kept / SR);
+                assert_eq!((s.vf.len() as i64 * FR, s.aud0 + kept, s.pos), (kept, s.pos, all.len() as i64));
+                assert!(s.aud == all[all.len() - s.aud.len()..], "not the end of the input after {sec} s");
+                if sec == 40 {
+                    s.stoks.extend([(true, 20), (false, 0)].map(|(start, back)| Token { id: id(start), frame: (s.pos / FR - back) as u32, logp: 0.0 }));
+                }
+                if sec >= 40 {
+                    let ws = s.stream_words();
+                    let now: Vec<(f32, f32)> = s.out(&ws, ws.iter().map(|w| w.w.clone()), 0.0).iter().map(|w| (w.start, w.end)).collect();
+                    assert_eq!(now.len(), 1);
+                    assert_eq!(*at.get_or_insert(now.clone()), now);
+                }
+            }
+            assert!(s.pending.capacity() <= 2 * FR as usize);
+        }
     }
 }
