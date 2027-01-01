@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 
 use crate::model::Token;
 
-use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
-use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, since, spans, trim_trail, units, words};
+use crate::session::{CAP, FR, PAD, SR, close, compress, frozen_tail, longest_pause, open_end, without_context};
+use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
@@ -45,6 +45,7 @@ pub struct Transcription<'m> {
     eou_tried_to: usize, // global frame up to which EOU was already checked for the current `open0`
     ended: bool,
     last_end: f64, // end of the last word given out (s)
+    last_frozen: Vec<(f64, String)>, // the last few words given out, as live
     para: crate::tinypar::ParaState,
     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
@@ -62,7 +63,7 @@ impl<'m> Transcription<'m> {
         Ok(Transcription {
             m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
             vad: VadState::new(), vad_in: false, vad_done: 0,
-            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0, last_frozen: Vec::new(),
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
         })
@@ -353,7 +354,7 @@ impl Transcription<'_> {
             };
             // the left context's own words are dropped
             let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
-            let mut ws = since(words(&self.m.asr.pieces, &tk, 0.0), o0);
+            let mut ws = without_context(words(&self.m.asr.pieces, &tk, 0.0), o0, &self.last_frozen);
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }
@@ -392,6 +393,7 @@ impl Transcription<'_> {
                 self.drain_old();
                 continue;
             }
+            self.last_frozen = frozen_tail(&ws);
             let ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
             if self.ended {
                 ws[0].w = cap(&ws[0].w);
