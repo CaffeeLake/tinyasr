@@ -41,6 +41,16 @@ unsafe fn text<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
 
+/// A file's path (null: empty). One that is not UTF-8 is an error: read as empty it would mean "no file".
+/// # Safety: p is null or a NUL-terminated string.
+#[cfg(feature = "std")]
+unsafe fn path<'a>(p: *const c_char) -> Result<&'a str, &'static str> {
+    if p.is_null() {
+        return Ok("");
+    }
+    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| "the path is not UTF-8")
+}
+
 /// The reason of a failure, NUL-terminated, cut to fit (at a character's start).
 /// # Safety: err is null or has err_len bytes.
 unsafe fn put_err(e: &str, err: *mut c_char, err_len: usize) {
@@ -238,8 +248,8 @@ pub unsafe extern "C" fn tinyasr_load_file(
 ) -> *mut Models {
     let r = (|| {
         // SAFETY: caller passes null or NUL-terminated UTF-8 path strings.
-        let asr = unsafe { text(asr_path) };
-        let vad = unsafe { text(vad_path) };
+        let asr = unsafe { path(asr_path) }?;
+        let vad = unsafe { path(vad_path) }?;
         if asr.is_empty() {
             return Err("no recognizer model");
         }
@@ -272,9 +282,8 @@ pub unsafe extern "C" fn tinyasr_set_para_file(
         return 0;
     };
     // SAFETY: caller passes null or a NUL-terminated path string.
-    let p = unsafe { text(para_path) };
-    let path = if p.is_empty() { None } else { Some(std::path::Path::new(p)) };
-    match m.set_para_file(path) {
+    let p = unsafe { path(para_path) };
+    match p.and_then(|p| m.set_para_file(if p.is_empty() { None } else { Some(std::path::Path::new(p)) })) {
         Ok(()) => 1,
         Err(e) => {
             // SAFETY: err is null or has err_len bytes.
@@ -605,6 +614,20 @@ pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path that is not UTF-8 is refused by name, not taken for "no file" (which turns paragraphs off and succeeds).
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_path_that_is_not_utf8_is_an_error() {
+        // SAFETY: null or NUL-terminated strings, and a buffer of the length given.
+        unsafe {
+            assert_eq!((path(core::ptr::null()), path(c"".as_ptr()), path(c"a/é".as_ptr())), (Ok(""), Ok(""), Ok("a/é")));
+            assert!(path(c"a/\xe9".as_ptr()).is_err()); // é in Latin-1
+            let mut err = [0 as c_char; 64];
+            assert!(tinyasr_load_file(c"a/\xe9".as_ptr(), c"vad".as_ptr(), err.as_mut_ptr(), err.len()).is_null());
+            assert_eq!(text(err.as_ptr()), "the path is not UTF-8");
+        }
+    }
 
     #[test]
     fn events_json_formats_floats_and_escapes() {
