@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::{LangInfo, Token, Units};
+use crate::tinypar::starts_lowercase;
 
 /// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
 /// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
@@ -257,6 +258,12 @@ const LAG: f64 = 0.32;
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
     let w = w.strip_suffix(['"', '»']).unwrap_or(w);
     w.ends_with(['.', '?', '!', '…', '។', '؟']) || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
+}
+
+/// Whether a sentence ends at word `j`. Not when the next word goes on in lower case: that dot belongs to an ordinal or
+/// an abbreviation (German "am 3. und 4. Mai").
+pub fn ends_at(ws: &[W], j: usize, lang: &LangInfo) -> bool {
+    is_end(&ws[j].w, lang) && !ws.get(j + 1).is_some_and(|n| starts_lowercase(&n.w))
 }
 
 /// The full stop a sentence gets when the model wrote none (the language's, from the model file).

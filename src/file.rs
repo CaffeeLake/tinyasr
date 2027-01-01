@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use crate::model::Token;
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
-use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, since, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, ends_at, heard_until, is_end, show_quotes, since, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
@@ -377,13 +377,14 @@ impl Transcription<'_> {
                     }
                 }
                 (ws.len(), b, 0)
-            } else if let Some(j) = (0..ws.len() - 1).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
+            } else if let Some(j) = (0..ws.len() - 1).rev().find(|&j| ends_at(&ws, j, &self.m.asr.langs[self.lang])) {
                 (j + 1, cut(&ws, j), (SR / FR) as usize)
             } else {
                 let j = longest_pause(&ws).unwrap_or(ws.len() - 2);
                 (j + 1, cut(&ws, j), (4 * SR / FR) as usize)
             };
             let next = next.max(self.open0 + 1);
+            let ended = keep > 0 && ends_at(&ws, keep - 1, &self.m.asr.langs[self.lang]);
             ws.truncate(keep);
             if ws.is_empty() {
                 self.open0 = next;
@@ -392,7 +393,6 @@ impl Transcription<'_> {
                 self.drain_old();
                 continue;
             }
-            let ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
             if self.ended {
                 ws[0].w = cap(&ws[0].w);
             }

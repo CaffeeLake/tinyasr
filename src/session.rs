@@ -16,7 +16,7 @@ use crate::model::Token;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
-use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, since, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, ends_at, is_end, norm, show_quotes, since, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word};
 
@@ -447,7 +447,7 @@ impl<'m> Session<'m> {
             self.committed.push(words.clone());
         }
         self.ev.push(Event::Commit(words));
-        self.ended = is_end(&self.open[n - 1].w, &self.m.asr.langs[self.lang]);
+        self.ended = ends_at(&self.open, n - 1, &self.m.asr.langs[self.lang]);
         let start = n.saturating_sub(3);
         self.last_frozen = self.open[start..n].iter().map(|w| (w.te, norm(&w.w))).collect();
         let b = (cut as f64 / FR as f64).round() as i64 * FR;
@@ -712,7 +712,7 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
 /// `past_cap` the earlier ones too: in a lively talk the last one changes with every re-decode, and nothing would be cut.
 fn sentence_cut(ws: &[W], prev: &[(f64, String)], heard: f64, past_cap: bool, lang: &crate::model::LangInfo) -> Option<usize> {
     let sure = |&j: &usize| heard - ws[j].te >= SURE && prev.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w));
-    let mut ends = (0..ws.len().saturating_sub(1)).rev().filter(|&j| is_end(&ws[j].w, lang));
+    let mut ends = (0..ws.len().saturating_sub(1)).rev().filter(|&j| ends_at(ws, j, lang));
     if past_cap { ends.find(sure) } else { ends.next().filter(sure) }
 }
 
@@ -757,7 +757,7 @@ mod tests {
     #[test]
     fn sentence_cut_past_cap() {
         let en = LangInfo::new("en");
-        let ws: Vec<W> = [("One.", 2.0), ("two", 4.0), ("three.", 6.0), ("Four.", 21.0), ("five", 22.0)].map(|(w, te)| W { w: w.into(), t: te - 0.2, te, ..W::default() }).into();
+        let ws: Vec<W> = [("One.", 2.0), ("Two", 4.0), ("three.", 6.0), ("Four.", 21.0), ("Five", 22.0)].map(|(w, te)| W { w: w.into(), t: te - 0.2, te, ..W::default() }).into();
         let prev = |l: &[(f64, &str)]| l.iter().map(|&(te, w)| (te, norm(w))).collect::<Vec<_>>();
         let cut = |p: &[(f64, &str)], heard, past_cap| sentence_cut(&ws, &prev(p), heard, past_cap, &en);
         let all = [(2.0, "One."), (6.05, "three."), (21.0, "Four.")];
@@ -766,6 +766,16 @@ mod tests {
         assert_eq!((cut(&all[..2], 23.0, false), cut(&all[..2], 23.0, true)), (None, Some(2))); // or new
         assert_eq!(cut(&[(6.5, "three."), (2.0, "On.")], 23.0, true), None); // moved, another word
         assert_eq!(cut(&[], 23.0, true), None);
+    }
+
+    /// An ordinal's dot is no sentence end.
+    #[test]
+    fn no_sentence_cut_after_an_ordinal() {
+        let de = LangInfo::new("de");
+        let ws: Vec<W> = [("Gut.", 1.0), ("Bis", 1.5), ("zum", 2.0), ("30.", 2.5), ("wollen", 3.0), ("wir", 3.5)].map(|(w, te)| sample_word(w, te)).into();
+        let prev: Vec<_> = ws.iter().map(|w| (w.te, norm(&w.w))).collect();
+        assert_eq!(sentence_cut(&ws, &prev, 6.0, false, &de), Some(0));
+        assert_eq!(sentence_cut(&ws[1..], &prev, 6.0, true, &de), None);
     }
 
     /// The bound on a region the model writes nothing on: it fires only past CAP and only with no words at all, so a

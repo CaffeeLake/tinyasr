@@ -681,7 +681,7 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
 }
 
 #[inline]
-fn starts_lowercase(s: &str) -> bool {
+pub(crate) fn starts_lowercase(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase())
 }
 
