@@ -126,7 +126,7 @@ impl Data<'_> {
             Data::F32(v) => v,
             Data::Int(q) => {
                 let n = dims[0];
-                let k: usize = dims[1..].iter().product();
+                let k = dim_prod(&dims[1..]).unwrap_or(0);
                 let mut out = Vec::with_capacity(n * k);
                 for r in 0..n {
                     for c in 0..k {
@@ -168,6 +168,11 @@ const TRUNCATED: &str = "model file: truncated";
 const BAD: &str = "model file: corrupted tensor header";
 const MISSING: &str = "model file: a tensor is missing (corrupted or wrong version?)";
 pub(crate) const SHAPE: &str = "model file: a tensor has an unexpected shape (corrupted or wrong version?)";
+
+/// Product of trailing tensor dims, `None` when it overflows `usize`.
+pub(crate) fn dim_prod(d: &[usize]) -> Option<usize> {
+    d.iter().try_fold(1usize, |a, &x| a.checked_mul(x))
+}
 const SETTING: &str = "model file: a setting is missing or out of range (corrupted or wrong version?)";
 
 enum Cursor<'a> {
@@ -441,7 +446,7 @@ impl<'a> Tensors<'a> {
     pub(crate) fn conv_linear(&mut self, k: &str, cout: usize, cin: usize) -> R<Linear> {
         let kk = 9 * cin;
         let (d, data) = self.take(&crate::compat::cat2(k, ".weight"))?;
-        if d.first() != Some(&cout) || d[1..].iter().product::<usize>() != kk {
+        if d.first() != Some(&cout) || dim_prod(&d[1..]) != Some(kk) {
             return Err(SHAPE);
         }
         let b = Some(self.vec(&crate::compat::cat2(k, ".bias"), cout)?);
@@ -464,7 +469,7 @@ impl<'a> Tensors<'a> {
     fn linear_named(&mut self, name: &str, bias: Option<&str>, n: Option<usize>, kk: usize) -> R<Linear> {
         let (d, data) = self.take(name)?;
         let rows = *d.first().ok_or(SHAPE)?;
-        let cols: usize = d[1..].iter().product();
+        let cols = dim_prod(&d[1..]).ok_or(SHAPE)?;
         if rows == 0 || n.is_some_and(|n| n != rows) || cols != kk || kk == 0 {
             return Err(SHAPE);
         }
@@ -1632,7 +1637,7 @@ impl Model {
         // front end: im2col weights stay PyTorch (cout, cin*9); `out` takes (f, c) instead of (c, f)
         let (od, odata) = w.take("encoder_embed.out.weight")?;
         let ok = FW * C3;
-        if od.first() != Some(&d0) || od[1..].iter().product::<usize>() != ok {
+        if od.first() != Some(&d0) || dim_prod(&od[1..]) != Some(ok) {
             return Err(SHAPE);
         }
         // column f * C3 + c reads PyTorch's c * FW + f
@@ -1669,7 +1674,7 @@ impl Model {
         let lang_vec = (0..n).map(|k| le[k * d0..(k + 1) * d0].to_vec()).collect();
         // decoder: embedding (vocabulary x dec_dim, dec_dim in groups of 4) and its convolution over `context` tokens
         let (dd, demb) = w.take("decoder.embedding.weight")?;
-        let dec_dim: usize = dd.get(1..).map_or(0, |r| r.iter().product());
+        let dec_dim = dd.get(1..).and_then(dim_prod).unwrap_or(0);
         if dd.len() < 2 || dec_dim == 0 || dec_dim % 4 != 0 || dd[0] == 0 {
             return Err(SHAPE);
         }
@@ -1739,7 +1744,7 @@ impl Model {
         let jdim = enc.n();
         let (jd, jdata) = w.take("joiner.output_linear.weight")?;
         let vocab = jd.first().copied().unwrap_or(0);
-        if vocab == 0 || jd[1..].iter().product::<usize>() != jdim || shared + size == 0 || shared + n * size > vocab || vocab > dd[0] {
+        if vocab == 0 || dim_prod(&jd[1..]) != Some(jdim) || shared + size == 0 || shared + n * size > vocab || vocab > dd[0] {
             return Err(SHAPE);
         }
         // int8 rows stay int8 (multiplied in f32: `QuantF`)
@@ -2928,5 +2933,43 @@ mod tests {
         let te = Tensors::parse(&b_exact).expect("TZF8 with exact pnc_slice parses");
         assert_eq!(te.pnc_slice, Some((expect_off, 8)));
         assert!(Model::from_bytes(&b_exact).is_err());
+    }
+
+    #[test]
+    fn zero_first_dim_shape_is_err_not_panic() {
+        let mut bad = b"TZF1".to_vec();
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        bad.extend_from_slice(&12u32.to_le_bytes());
+        for (k, v) in [
+            ("left_context", 0i32),
+            ("chunk", 16),
+            ("context", 6),
+            ("n_stacks", 1),
+            ("pos_dim", 2),
+            ("encoder_dim.0", 4),
+            ("num_encoder_layers.0", 1),
+            ("downsampling_factor.0", 1),
+            ("num_heads.0", 1),
+            ("query_head_dim.0", 1),
+            ("pos_head_dim.0", 1),
+            ("cnn_module_kernel.0", 1),
+        ] {
+            push_str(&mut bad, k);
+            bad.extend_from_slice(&v.to_le_bytes());
+        }
+        bad.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut bad, "encoder.encoders.0.layers.0.self_attn_weights.in_proj.weight");
+        bad.push(4);
+        for d in [0u32, u32::MAX, u32::MAX, u32::MAX] {
+            bad.extend_from_slice(&d.to_le_bytes());
+        }
+        while bad.len() % 4 != 0 {
+            bad.push(0);
+        }
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Model::from_bytes(&bad).is_err());
     }
 }
