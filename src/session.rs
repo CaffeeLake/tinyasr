@@ -226,7 +226,7 @@ impl<'m> Session<'m> {
         }
         self.finished = true;
         if !self.skip_stream {
-            self.stream.finish();
+            self.stoks.extend(self.stream.finish());
         }
         self.redecode(true);
         self.close_last();
@@ -395,6 +395,14 @@ impl<'m> Session<'m> {
         let a = self.aud0.max(self.open0 - self.ctx_len) / FR;
         let b = self.pos / FR; // frames (cuts and the buffer are frame aligned)
         if b * FR - self.open0 < SR / 5 {
+            return;
+        }
+        // A late full stop can trigger a refresh even after the last sentence was frozen.
+        // Don't decode an empty pause as another sentence, including at finish. A word
+        // from the stream is enough to keep short speech the VAD might have missed.
+        if skip_silent_redecode(self.spoke, &self.open, || self.tail()) {
+            self.full_dirty = false;
+            self.ntok = self.stoks.len();
             return;
         }
         let (x, map) = {
@@ -843,6 +851,12 @@ fn open_needs_final(beam: usize, opt_beam: usize, used_ctx: bool, has_ctx: bool)
     beam < opt_beam || (!used_ctx && has_ctx)
 }
 
+/// Whether `redecode` can skip an empty silent region (including at `finish`): no VAD speech since the last commit,
+/// no open words, and no alphanumeric word in the live stream tail after `open0`.
+fn skip_silent_redecode(spoke: bool, open: &[W], tail: impl FnOnce() -> Vec<W>) -> bool {
+    !spoke && open.is_empty() && !tail().iter().any(|w| w.w.chars().any(char::is_alphanumeric))
+}
+
 /// Whether `frame` should trigger a live re-decode. Once the open region reaches `CAP`, stop waiting for an
 /// unbounded adaptive `gap` after `CAP / 4` of new audio so a slow device keeps committing instead of growing memory.
 fn should_redecode(
@@ -1255,5 +1269,51 @@ mod tests {
             assert!(s.vf.last().is_none_or(|v| *v), "not heard as speech");
         }
         assert_eq!(words.iter().filter(|w| **w == norm(&m.asr.pieces[id])).count(), 1, "{words:?}");
+    }
+
+    #[test]
+    fn silent_tail_skip_guard() {
+        // Pure silence or punctuation-only stream tail skips redecode.
+        assert!(skip_silent_redecode(false, &[], Vec::new));
+        assert!(skip_silent_redecode(false, &[], || vec![sample_word(".", 1.2), sample_word("。", 1.4)]));
+        // A flushed alphanumeric stream word after open0 still triggers redecode.
+        assert!(!skip_silent_redecode(false, &[], || vec![sample_word("yes", 1.2)]));
+        // Spoken VAD or open words never skip (and do not even need to inspect the tail).
+        assert!(!skip_silent_redecode(true, &[], || panic!("tail should not be evaluated when spoke is true")));
+        assert!(!skip_silent_redecode(false, &[sample_word("hi", 0.5)], || panic!("tail should not be evaluated when open is non-empty")));
+        // A late stream copy of a just-frozen word is deduped by `dedup_stream_tail` and skipped.
+        let frozen = vec![(1.2, norm("hello."))];
+        let mut tw = vec![sample_word("hello", 1.3)];
+        dedup_stream_tail(&mut tw, &[], &frozen);
+        assert!(skip_silent_redecode(false, &[], || tw));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn finish_silence_skips_redecode_but_stream_word_runs_it() {
+        let dir = std::env::var_os("TINYASR_TEST_MODELS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models")));
+        let Ok(m) = Models::load_file(dir.join("bg-sr-hr-bs-sl-mk.tzf"), dir.join("silero_vad.onnx")) else { return };
+        // Pure silence: finish() must skip redecode(true) and commit no words (#29, #34, #133).
+        let mut s = Session::new(&m, "sl", Options { beam: 1, ..Options::default() }).unwrap();
+        let mut ev = s.push(&[0.0; 16_000]);
+        ev.extend(s.finish());
+        assert_eq!(s.full_at, 0, "silent finish should skip redecode(true)");
+        assert_eq!(s.dec_len, 0, "silent finish should not run full pass");
+        for e in ev {
+            if let Event::Commit(ws) = e {
+                assert!(ws.is_empty(), "unexpected words on silence: {ws:?}");
+            }
+        }
+        assert!(s.finish().is_empty());
+
+        // Short speech missed by VAD but heard by the stream: finish() must still run redecode(true).
+        let mut s2 = Session::new(&m, "sl", Options { beam: 1, ..Options::default() }).unwrap();
+        s2.push(&[0.0; 16_000]);
+        let id = m.asr.pieces.iter().position(|p| p.starts_with('▁') && p.chars().any(char::is_alphanumeric)).unwrap() as u32;
+        s2.stoks.push(Token { id, frame: 10, logp: 0.0 });
+        s2.finish();
+        assert_eq!(s2.full_at, 16_000, "non-silent stream word should still trigger final redecode");
     }
 }
