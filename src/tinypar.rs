@@ -353,8 +353,7 @@ impl TinyPar {
 
     /// Map a tinyasr language tag ("en", "zh-Hans", "uz-Latn", "ar-EG") to our lang_id (0 = unk).
     pub(crate) fn lang_id(&self, code: &str) -> usize {
-        let base = code.split(['-', '_']).next().unwrap_or("");
-        self.lang_list.iter().position(|c| c.eq_ignore_ascii_case(base)).unwrap_or(0)
+        lang_index(&self.lang_list, code)
     }
 
     /// Predict `[p0, p1, p2]` for each sentence `0..sents.len()` (break BEFORE sentence `i`).
@@ -594,6 +593,23 @@ impl TinyPar {
             }
         }
     }
+}
+
+/// The place of a tinyasr language in the model's list: its base code, but Kurdish by its variant, as the list has the
+/// two under codes of their own (ku.tzf names them "ku-Sorani", "ku-Kurmanji"). 0 (unk) if the list lacks it.
+fn lang_index(list: &[String], code: &str) -> usize {
+    let mut parts = code.split(['-', '_']);
+    let base = parts.next().unwrap_or("");
+    let c = if base.eq_ignore_ascii_case("ku") {
+        match (parts.next(), parts.next()) {
+            (Some(v), None) if v.eq_ignore_ascii_case("sorani") => "ckb",
+            (Some(v), None) if v.eq_ignore_ascii_case("kurmanji") => "kmr",
+            _ => base,
+        }
+    } else {
+        base
+    };
+    list.iter().position(|l| l.eq_ignore_ascii_case(c)).unwrap_or(0)
 }
 
 #[inline]
@@ -1074,6 +1090,31 @@ impl TinyPar {
 mod tests {
     use super::*;
 
+    /// The codes of the recognizer's files in the list of tinypar.tpar (shortened).
+    #[test]
+    fn language_codes() {
+        let list = ["unk", "ckb", "en", "no", "sr", "uz", "zh"].map(String::from);
+        for (code, l) in [
+            ("en", "en"),
+            ("zh-Hans", "zh"),
+            ("uz-Latin-Russian", "uz"),
+            ("sr_latn", "sr"),
+            ("no-Bokmål", "no"),
+            ("ku-Sorani", "ckb"),
+            ("KU-sorani", "ckb"),
+            ("ku_Sorani", "ckb"),
+        ] {
+            assert_eq!(list[lang_index(&list, code)], l, "{code}");
+        }
+        for code in ["ku-Kurmanji", "ku_Kurmanji", "xx", ""] {
+            assert_eq!(lang_index(&list, code), 0, "{code}"); // not in the list
+        }
+        let with_kmr = ["unk", "ckb", "kmr"].map(String::from);
+        for (code, l) in [("ku-Sorani", "ckb"), ("ku-Kurmanji", "kmr"), ("ku_kurmanji", "kmr")] {
+            assert_eq!(with_kmr[lang_index(&with_kmr, code)], l, "{code}");
+        }
+    }
+
     #[test]
     fn tpar4_load_and_predict() {
         let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
@@ -1081,6 +1122,8 @@ mod tests {
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
         assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
+        assert_ne!(m.lang_id("ku-Sorani"), 0);
+        assert_eq!(m.lang_id("ku-Sorani"), m.lang_id("ckb"));
         let sents = [
             "Hey guys, welcome back to the channel.",
             "Today we are talking about Fortnite and how player-made maps took over half of all playtime.",
