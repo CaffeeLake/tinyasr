@@ -94,11 +94,13 @@ impl ContextGraph {
                 continue;
             }
             let mut cur = 0usize;
+            let mut complete = true;
             for &tok in seq {
                 if let Some(&(_, next)) = nodes[cur].edges.iter().find(|&&(t, _)| t == tok) {
                     cur = next as usize;
                 } else {
                     if nodes.len() >= u16::MAX as usize {
+                        complete = false;
                         break;
                     }
                     let next = nodes.len() as u16;
@@ -108,7 +110,9 @@ impl ContextGraph {
                     cur = next as usize;
                 }
             }
-            is_end[cur] = true;
+            if complete {
+                is_end[cur] = true;
+            }
         }
 
         for n in &mut nodes {
