@@ -16,7 +16,7 @@ use crate::model::Token;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
-use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, since, spans, split_word, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, ends_at, is_end, norm, show_quotes, since, spans, split_word, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word};
 
@@ -559,7 +559,7 @@ impl<'m> Session<'m> {
         self.ended = if pnc.is_some() {
             words.last().is_some_and(|w| is_end(&w.text, lang))
         } else {
-            is_end(&self.open[n - 1].w, lang)
+            ends_at(&self.open, n - 1, lang)
         };
         if self.m.para.is_some() {
             self.committed.push(words.clone());
@@ -933,7 +933,7 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
 /// `past_cap` the earlier ones too: in a lively talk the last one changes with every re-decode, and nothing would be cut.
 fn sentence_cut(ws: &[W], prev: &[(f64, String)], heard: f64, past_cap: bool, lang: &crate::model::LangInfo) -> Option<usize> {
     let sure = |&j: &usize| heard - ws[j].te >= SURE && prev.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w));
-    let mut ends = (0..ws.len().saturating_sub(1)).rev().filter(|&j| is_end(&ws[j].w, lang));
+    let mut ends = (0..ws.len().saturating_sub(1)).rev().filter(|&j| ends_at(ws, j, lang));
     if past_cap { ends.find(sure) } else { ends.next().filter(sure) }
 }
 
@@ -1124,7 +1124,7 @@ mod tests {
     #[test]
     fn sentence_cut_past_cap() {
         let en = LangInfo::new("en");
-        let ws: Vec<W> = [("One.", 2.0), ("two", 4.0), ("three.", 6.0), ("Four.", 21.0), ("five", 22.0)].map(|(w, te)| W { w: w.into(), t: te - 0.2, te, ..W::default() }).into();
+        let ws: Vec<W> = [("One.", 2.0), ("Two", 4.0), ("three.", 6.0), ("Four.", 21.0), ("Five", 22.0)].map(|(w, te)| W { w: w.into(), t: te - 0.2, te, ..W::default() }).into();
         let prev = |l: &[(f64, &str)]| l.iter().map(|&(te, w)| (te, norm(w))).collect::<Vec<_>>();
         let cut = |p: &[(f64, &str)], heard, past_cap| sentence_cut(&ws, &prev(p), heard, past_cap, &en);
         let all = [(2.0, "One."), (6.05, "three."), (21.0, "Four.")];
@@ -1133,6 +1133,61 @@ mod tests {
         assert_eq!((cut(&all[..2], 23.0, false), cut(&all[..2], 23.0, true)), (None, Some(2))); // or new
         assert_eq!(cut(&[(6.5, "three."), (2.0, "On.")], 23.0, true), None); // moved, another word
         assert_eq!(cut(&[], 23.0, true), None);
+    }
+
+    /// An ordinal's dot before a lowercase word is no sentence end, while hard stops (? ! … ። ፧ 。 ।) and Georgian still split.
+    #[test]
+    fn no_sentence_cut_after_dot_before_lowercase() {
+        let de = LangInfo::new("de");
+        let ws: Vec<W> = [("Gut.", 1.0), ("Am", 1.5), ("3.", 2.0), ("und", 2.5), ("4.", 3.0), ("Mai", 3.5)]
+            .map(|(w, te)| sample_word(w, te))
+            .into();
+        let prev: Vec<_> = ws.iter().map(|w| (w.te, norm(&w.w))).collect();
+        // "3." followed by "und" does NOT split, while "Gut." before "Am" and "4." before "Mai" can.
+        assert_eq!(sentence_cut(&ws[..4], &prev, 6.0, false, &de), Some(0));
+        assert_eq!(sentence_cut(&ws[1..4], &prev, 6.0, true, &de), None);
+
+        let ord: Vec<W> = [("Gut.", 1.0), ("Bis", 1.5), ("zum", 2.0), ("30.", 2.5), ("wollen", 3.0), ("wir", 3.5)]
+            .map(|(w, te)| sample_word(w, te))
+            .into();
+        let prev_ord: Vec<_> = ord.iter().map(|w| (w.te, norm(&w.w))).collect();
+        assert_eq!(sentence_cut(&ord, &prev_ord, 6.0, false, &de), Some(0));
+        assert_eq!(sentence_cut(&ord[1..], &prev_ord, 6.0, true, &de), None);
+
+        // Hard stops (? ! … ። ፧ 。 ।) MUST still split before a lowercase word.
+        let en = LangInfo::new("en");
+        for (end_w, next_w) in [
+            ("Ready?", "iPhone"),
+            ("Hello!", "world"),
+            ("Wait…", "world"),
+            ("Wait...", "world"),
+            ("ይችላል።", "world"),
+            ("ምንድን፧", "world"),
+            ("好的。", "world"),
+            ("ভালো।", "world"),
+        ] {
+            let pair = [sample_word(end_w, 1.0), sample_word(next_w, 1.5)];
+            let prev_p = vec![(1.0, norm(end_w))];
+            assert_eq!(sentence_cut(&pair, &prev_p, 4.0, false, &en), Some(0), "{end_w} {next_w}");
+        }
+
+        // Georgian has no capitals, so "." followed by a Georgian word MUST still split.
+        let ka = LangInfo::new("ka");
+        let geo = [sample_word("ამინდია.", 1.0), sample_word("ხვალ", 1.5)];
+        let prev_geo = vec![(1.0, norm("ამინდია."))];
+        assert_eq!(sentence_cut(&geo, &prev_geo, 4.0, false, &ka), Some(0));
+    }
+
+    /// Raw-ASR models with embedded TPNC have lowercase-only ASR words: sentence_cut_ends must still cut at TPNC ends.
+    #[test]
+    fn pnc_sentence_cut_preserves_lowercase_asr_vocab() {
+        let ws: Vec<W> = [("one", 2.0), ("two", 4.0), ("three", 6.0), ("four", 21.0), ("five", 22.0)]
+            .map(|(w, te)| sample_word(w, te))
+            .into();
+        let ends = |l: &[(f64, &str)]| l.iter().map(|&(te, w)| (te, norm(w))).collect::<Vec<_>>();
+        let all = ends(&[(2.0, "one"), (6.05, "three"), (21.0, "four")]);
+        assert_eq!(sentence_cut_ends(&ws, &all, &all, 23.0, false), Some(3));
+        assert_eq!(sentence_cut_ends(&ws, &all, &all, 22.0, true), Some(2));
     }
 
     /// The bound on a region the model writes nothing on: it fires only past CAP and only with no words at all, so a

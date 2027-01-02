@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::{LangInfo, Token, Units};
+use crate::tinypar::starts_lowercase;
 
 /// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
 /// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
@@ -298,6 +299,19 @@ pub fn is_end(w: &str, lang: &LangInfo) -> bool {
         || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
 }
 
+/// Whether a sentence ends at word `j`. Not at a plain `.` when the next word goes on in lower case: that dot
+/// belongs to an ordinal or an abbreviation (German "am 3. und 4. Mai"). Hard stops (? ! … ... ። ፧ 。 । etc.) still
+/// end the sentence even before a lowercase word ("Ready? iPhone"), and Georgian letters have no capitals.
+pub fn ends_at(ws: &[W], j: usize, lang: &LangInfo) -> bool {
+    let Some(w) = ws.get(j) else { return false };
+    if !is_end(&w.w, lang) {
+        return false;
+    }
+    let stripped = w.w.strip_suffix(['"', '»']).unwrap_or(&w.w);
+    let plain_dot = stripped.ends_with('.') && !stripped.ends_with("...");
+    !(plain_dot && ws.get(j + 1).is_some_and(|n| starts_lowercase(&n.w)))
+}
+
 /// The full stop a sentence gets when the model wrote none (the language's, from the model file).
 pub fn end_mark(lang: &crate::model::LangInfo) -> char {
     lang.full_stop
@@ -556,5 +570,34 @@ mod tests {
         assert_eq!(trim_trail("ርዕስ፦", &am), "ርዕስ");
         assert_eq!(trim_trail("ቃል፡", &am), "ቃል");
         assert_eq!(end_mark(&am), '።');
+    }
+
+    #[test]
+    fn ends_at_dot_before_lowercase_only() {
+        let mk = |s: &str| -> Vec<W> { s.split(' ').map(|w| W { w: w.into(), ..W::default() }).collect() };
+        let de = LangInfo::new("de");
+        let ws = mk("am 3. und 4. Mai");
+        assert!(!ends_at(&ws, 1, &de)); // "3." before "und"
+        assert!(ends_at(&ws, 3, &de));  // "4." before "Mai"
+        let quoted = mk("«end.» he said.");
+        assert!(!ends_at(&quoted, 0, &LangInfo::new("en")));
+        assert!(ends_at(&quoted, 2, &LangInfo::new("en"))); // last word
+        let en = LangInfo::new("en");
+        for (pair, want) in [
+            ("Ready? iPhone", true),
+            ("Hello! world", true),
+            ("Wait… world", true),
+            ("Wait... world", true),
+            ("«Ready?» iPhone", true),
+            ("end. next", false),
+        ] {
+            let p = mk(pair);
+            assert_eq!(ends_at(&p, 0, &en), want, "{pair}");
+        }
+        let ka = LangInfo::new("ka");
+        assert!(ends_at(&mk("ამინდია. ხვალ"), 0, &ka));
+        let am = LangInfo { full_stop: '።', ..LangInfo::new("am") };
+        assert!(ends_at(&mk("ይችላል። iPhone"), 0, &am));
+        assert!(ends_at(&mk("ምንድን፧ iPhone"), 0, &am));
     }
 }

@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use crate::model::Token;
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, frozen_tail, is_abbrev_dot, longest_pause, open_end, without_context};
-use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, norm, show_quotes, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, ends_at, heard_until, is_end, norm, show_quotes, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
@@ -296,7 +296,8 @@ impl Transcription<'_> {
                             }
                         }
                         let pnc_eou = if end || (pnc.is_some() && (quiet >= PAD as usize || !share)) { Some(true) } else { None };
-                        return Some(self.finish_piece(ws, n, 0, pnc_eou, false, false, quiet));
+                        let raw_ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
+                        return Some(self.finish_piece(ws, n, 0, pnc_eou, false, false, quiet, raw_ended));
                     }
                     // No more speech can follow, so the trailing silence counts toward progress.
                     self.open0 = n;
@@ -312,7 +313,8 @@ impl Transcription<'_> {
                             }
                         }
                         let next = self.open0.max(n.saturating_sub(LEAD));
-                        return Some(self.finish_piece(ws, next, 0, Some(true), false, false, quiet));
+                        let raw_ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
+                        return Some(self.finish_piece(ws, next, 0, Some(true), false, false, quiet, raw_ended));
                     }
                     // After a full silence cut (3 s with a head, 1.6 s without), left context from the previous piece
                     // is stale: clear it so long silent stretches after a cut don't grow the audio buffer unboundedly.
@@ -521,7 +523,7 @@ impl Transcription<'_> {
                     );
                     (0..probe.len() - 1).rev().find(|&j| is_end(&probe[j].text, lang_info) && !is_abbrev_dot(&probe[j].text))
                 } else {
-                    (0..ws.len() - 1).rev().find(|&j| is_end(&ws[j].w, lang_info))
+                    (0..ws.len() - 1).rev().find(|&j| ends_at(&ws, j, lang_info))
                 };
                 if let Some(j) = sent_cut {
                     pnc_eou = Some(true);
@@ -534,6 +536,7 @@ impl Transcription<'_> {
                 }
             };
             let next = next.max(self.open0 + 1);
+            let raw_ended = keep > 0 && ends_at(&ws, keep - 1, &self.m.asr.langs[self.lang]);
             self.rest = ws.split_off(keep);
             self.rest.retain(|w| w.te + HEARD_OUT <= (b as i64 * FR) as f64 / SR as f64);
             if ws.is_empty() {
@@ -543,7 +546,7 @@ impl Transcription<'_> {
                 self.drain_old();
                 continue;
             }
-            return Some(self.finish_piece(ws, next, ctx, pnc_eou, pnc_unfinished, pnc_suppress_end, quiet));
+            return Some(self.finish_piece(ws, next, ctx, pnc_eou, pnc_unfinished, pnc_suppress_end, quiet, raw_ended));
         }
     }
 
@@ -556,10 +559,10 @@ impl Transcription<'_> {
         pnc_unfinished: bool,
         pnc_suppress_end: bool,
         quiet: usize,
+        raw_ended: bool,
     ) -> Vec<Word> {
         let pnc = self.m.asr.pnc.as_ref().filter(|p| p.applies_to(self.m.code(self.lang)));
         self.last_frozen = frozen_tail(&ws);
-        let raw_ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
         if pnc.is_none() && self.ended {
             ws[0].w = cap(&ws[0].w, &self.m.asr.langs[self.lang]);
         }

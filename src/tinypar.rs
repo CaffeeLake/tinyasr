@@ -703,7 +703,7 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
 
 /// Not Georgian: all its letters are lower case to Unicode, also the first one of a sentence.
 #[inline]
-fn starts_lowercase(s: &str) -> bool {
+pub(crate) fn starts_lowercase(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase() && !crate::text::georgian(c))
 }
 
