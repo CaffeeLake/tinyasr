@@ -108,8 +108,9 @@ impl<'m> Session<'m> {
     /// `lang`: the one language to recognize in: a code of [`Models::langs`], or a plain language the model has variants
     /// of ("uz": its first, "uz-Latn"). No language (""), a list, or a language the model does not have is an
     /// error: to choose among several, run [`crate::lid::Model::detect`] first and pass its answer.
-    pub fn new(m: &'m Models, lang: &str, opt: Options) -> Result<Session<'m>, String> {
+    pub fn new(m: &'m Models, lang: &str, mut opt: Options) -> Result<Session<'m>, String> {
         let lang = m.one_lang(lang)?;
+        opt.beam = opt.beam.clamp(1, crate::model::MAX_BEAM);
         Ok(Session {
             m,
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

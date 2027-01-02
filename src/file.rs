@@ -62,7 +62,7 @@ impl<'m> Transcription<'m> {
         Ok(Transcription {
             m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
             vad: VadState::new(), vad_in: false, vad_done: 0,
-            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+            lang, beam: beam.clamp(1, crate::model::MAX_BEAM), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
         })

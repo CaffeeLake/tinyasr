@@ -1151,6 +1151,9 @@ impl Embed {
 
 // ---------------------------------------------------------------------------------------------- model
 
+/// Upper bound on beam width to prevent excessive allocations from untrusted inputs.
+pub(crate) const MAX_BEAM: usize = 64;
+
 /// A recognized token: vocabulary id, output frame (40 ms) and log-probability.
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
@@ -1878,7 +1881,7 @@ impl Model {
         // decoder: embedding (vocabulary x dec_dim, dec_dim in groups of 4) and its convolution over `context` tokens
         let (dd, demb) = w.take("decoder.embedding.weight")?;
         let dec_dim = dd.get(1..).and_then(dim_prod).unwrap_or(0);
-        if dd.len() < 2 || dec_dim == 0 || dec_dim % 4 != 0 || dd[0] == 0 {
+        if dd.len() < 2 || dec_dim == 0 || dec_dim > 4096 || dec_dim % 4 != 0 || dd[0] == 0 {
             return Err(SHAPE);
         }
         let dec_emb = match demb {
@@ -1899,7 +1902,8 @@ impl Model {
         } else {
             context
         };
-        let dec_conv_raw = w.vec("decoder.conv.weight", dec_dim * 4 * k1)?;
+        let dec_conv_len = dec_dim.checked_mul(4).and_then(|v| v.checked_mul(k1)).ok_or(SHAPE)?;
+        let dec_conv_raw = w.vec("decoder.conv.weight", dec_conv_len)?;
         // Pack dec_conv into ((g * k1 + k) * 4 + i) * 4 + (o % 4) when dec_dim % 4 == 0 for fast NEON 4x4 grouped conv.
         let dec_conv = if dec_dim % 4 == 0 {
             let ng = dec_dim / 4;
@@ -2372,6 +2376,7 @@ impl Model {
         beam: usize,
         ctx: Option<&crate::context::ContextGraph>,
     ) {
+        let beam = beam.clamp(1, MAX_BEAM);
         for h in hyps.iter_mut() {
             self.ensure_lang(&mut h.dec, lang);
         }
@@ -2445,6 +2450,7 @@ impl Model {
         beam: usize,
         ctx: Option<&crate::context::ContextGraph>,
     ) -> Vec<Token> {
+        let beam = beam.clamp(1, MAX_BEAM);
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let out = self.joiner.out.lang(lang);

@@ -210,6 +210,7 @@ impl Models {
     /// thread to the cores you want them on. Results are the same for any number of threads.
     #[cfg(feature = "std")]
     pub fn set_threads(&mut self, threads: usize) {
+        let threads = threads.min(par::MAX_THREADS);
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
     }
 
@@ -218,6 +219,7 @@ impl Models {
     /// too small to be worth splitting stay on one thread).
     #[cfg(feature = "std")]
     pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
+        let threads = threads.min(par::MAX_THREADS);
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
     }
 

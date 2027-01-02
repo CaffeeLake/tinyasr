@@ -467,6 +467,7 @@ impl Model {
     /// number of threads. Call it before the model is shared.
     #[cfg(feature = "std")]
     pub fn set_threads(&mut self, threads: usize) {
+        let threads = threads.min(crate::par::MAX_THREADS);
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
     }
 
@@ -475,6 +476,7 @@ impl Model {
     /// once.
     #[cfg(feature = "std")]
     pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
+        let threads = threads.min(crate::par::MAX_THREADS);
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
     }
 
@@ -636,6 +638,9 @@ impl Model {
                         }
                         *v = audio[i.clamp(0, last) as usize];
                     }
+                }
+                for v in &mut win {
+                    *v = if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 };
                 }
                 self.fft.power(&win, prow);
             }
@@ -983,7 +988,7 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             }
             if norm.abs() > 1e-9 { acc / norm } else { 0.0 }
         };
-        out.push(acc);
+        out.push(if acc.is_finite() { acc.clamp(-1e6, 1e6) } else { 0.0 });
     }
     out
 }
