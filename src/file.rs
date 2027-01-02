@@ -7,7 +7,7 @@
 //! each pause, as live), or 3 s of silence; at most 20 s. It is decoded with the live session's pause compression and
 //! left context (a piece the head ended: from the encoder output the head read, `next_here`); a piece cut at 20 s
 //! keeps its words up to the last . ? ! (else up to its longest pause) and the rest is decoded again with the next
-//! piece, as the live session does.
+//! piece, as the live session does (see [`join_cut`] for words only the first decoding wrote).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use crate::model::Token;
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
-use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, since, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, norm, show_quotes, since, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
@@ -24,6 +24,9 @@ const LONG: usize = 75;
 /// Frames of silence (1 s) kept before speech the VAD has not flagged yet: what `compress` keeps before a piece's first
 /// speech when the audio is given whole.
 const LEAD: usize = 25;
+/// Audio a decoding must have heard after a word at the end of a piece cut short for the word to count (s). With under
+/// 0.25 s, one in five is another word once the rest is heard; from here on, one in forty.
+const HEARD_OUT: f64 = 0.8;
 /// Maximum left context frames a subsequent piece may request (4 s).
 const MAX_CTX: usize = (4 * SR / FR) as usize;
 
@@ -45,6 +48,7 @@ pub struct Transcription<'m> {
     eou_tried_to: usize, // global frame up to which EOU was already checked for the current `open0`
     ended: bool,
     last_end: f64, // end of the last word given out (s)
+    rest: Vec<W>,  // what the piece before, cut short, wrote after its cut
     para: crate::tinypar::ParaState,
     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
@@ -62,7 +66,7 @@ impl<'m> Transcription<'m> {
         Ok(Transcription {
             m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
             vad: VadState::new(), vad_in: false, vad_done: 0,
-            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0, rest: Vec::new(),
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
         })
@@ -353,7 +357,7 @@ impl Transcription<'_> {
             };
             // the left context's own words are dropped
             let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
-            let mut ws = since(words(&self.m.asr.pieces, &tk, 0.0), o0);
+            let mut ws = join_cut(core::mem::take(&mut self.rest), since(words(&self.m.asr.pieces, &tk, 0.0), o0));
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }
@@ -384,7 +388,8 @@ impl Transcription<'_> {
                 (j + 1, cut(&ws, j), (4 * SR / FR) as usize)
             };
             let next = next.max(self.open0 + 1);
-            ws.truncate(keep);
+            self.rest = ws.split_off(keep);
+            self.rest.retain(|w| w.te + HEARD_OUT <= (b as i64 * FR) as f64 / SR as f64);
             if ws.is_empty() {
                 self.open0 = next;
                 self.ctx = ctx;
@@ -407,7 +412,41 @@ impl Transcription<'_> {
     }
 }
 
+/// The words `ws` of a piece that starts at a cut, after those the piece before had written there (`rest`) and this
+/// decoding did not: it hears at most 4 s of what was said before the cut, and now and then leaves out the first words,
+/// or times the first one before the cut.
+fn join_cut(mut rest: Vec<W>, mut ws: Vec<W>) -> Vec<W> {
+    let t1 = ws.first().map_or(f64::INFINITY, |w| w.t - 0.1);
+    let again = |w: &W| ws.iter().any(|o| (o.te - w.te).abs() < 0.5 && norm(&o.w) == norm(&w.w));
+    rest.retain(|w| w.te < t1 && !again(w));
+    rest.append(&mut ws);
+    rest
+}
+
 /// Frame halfway between word j and j + 1.
 fn cut(ws: &[W], j: usize) -> usize {
     ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_lost_at_a_cut_stay() {
+        let ws = |l: &[(&str, f64, f64)]| l.iter().map(|&(w, t, te)| W { w: w.into(), t, te, ..W::default() }).collect::<Vec<_>>();
+        let join = |rest: &[(&str, f64, f64)], new: &[(&str, f64, f64)]| {
+            join_cut(ws(rest), ws(new)).iter().map(|w| w.w.as_str()).collect::<Vec<_>>().join(" ")
+        };
+        let rest = [("Xullas,", 3.08, 3.72), ("avia", 5.0, 5.24), ("chiptalar", 5.48, 5.96)];
+        // left out (or timed before the cut, and so dropped): it stays, the words written again come from the new decoding
+        assert_eq!(join(&rest, &[("aviachiptalar", 5.0, 5.96), ("sotib", 6.12, 6.28)]), "Xullas, aviachiptalar sotib");
+        // written again: as in the new decoding
+        assert_eq!(join(&rest, &[("Xullas", 3.04, 3.72), ("avia", 5.0, 5.24)]), "Xullas avia");
+        // also when it is timed a little later
+        assert_eq!(join(&[("But", 28.16, 28.16)], &[("But", 28.28, 28.28), ("whenever", 28.6, 28.84)]), "But whenever");
+        // nothing written at all
+        assert_eq!(join(&rest, &[]), "Xullas, avia chiptalar");
+        assert_eq!(join(&[], &[("a", 1.0, 1.0)]), "a");
+    }
 }
