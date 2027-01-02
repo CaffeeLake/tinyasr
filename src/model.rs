@@ -311,10 +311,12 @@ impl<'a> Tensors<'a> {
             // TZF7 (tinyasr 7): optional VAD speech thresholds "vad_on" / "vad_off" (e.g. Arabic: ultra-soft 0.10 / 0.06),
             // which a version 6 library would ignore;
             // TZF8 (tinyasr 11): TZF7 + optional embedded PnC (.tpnc) model right after `pieces`: `<u32 pnc_len>`
-            // followed by exact `pnc_len` bytes of a self-contained TPNC1+TVOC blob (or 0 / EOF if absent).
+            // followed by exact `pnc_len` bytes of a self-contained TPNC1+TVOC blob (or 0 / EOF if absent);
+            // TZF9 (tinyasr 12): TZF8 + an optional VAD hangover "vad_hangover" (40 ms frames a turn stays speech after
+            // the thresholds say it ended), which a version 11 library would ignore.
             b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true, false),
-            b"TZF8" => (true, true, true),
-            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7/TZF8)"),
+            b"TZF8" | b"TZF9" => (true, true, true),
+            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7/TZF8/TZF9)"),
         };
         let mut cfg = BTreeMap::new();
         for _ in 0..r.u32()? {
@@ -372,7 +374,7 @@ impl<'a> Tensors<'a> {
                 pnc_slice = Some((off, pnc_len));
             }
             if r.remaining() != 0 {
-                return Err("model file: trailing bytes after TZF8 PnC section");
+                return Err("model file: trailing bytes after TZF8/TZF9 PnC section");
             }
         }
         Ok(Tensors { cfg, text, t, src: r.into_source(), pieces, pnc_slice })
@@ -1602,7 +1604,13 @@ pub struct Model {
     /// "vad_off" text settings; default 0.5 / 0.35).
     pub vad_on: f32,
     pub vad_off: f32,
+    /// 40 ms frames that stay speech after the thresholds end it, so breaths and gasps inside a turn do not cut it into
+    /// pieces (TZF9: "vad_hangover" text setting, at most [`VAD_HANGOVER_MAX`]; default 0, no hangover).
+    pub vad_hangover: usize,
 }
+
+/// Largest "vad_hangover" (1 s): sentence ends wait for 1.6-3 s of silence, a hangover near that would hide them.
+pub const VAD_HANGOVER_MAX: usize = 25;
 
 /// A language of the model: its code and how its text is written, all from the model file (TZF3: "lang.K" = code,
 /// "lang.K.full_stop", "lang.K.quotes", "lang.K.own", "lang.K.syllables"; TZF6: "lang.K.units", "lang.K.ends",
@@ -2007,7 +2015,7 @@ impl Model {
             }
             None => None,
         };
-        let (vad_on, vad_off) = vad_thresholds(&w.text)?;
+        let (vad_on, vad_off, vad_hangover) = vad_thresholds(&w.text)?;
         Ok(Model {
             head,
             pnc,
@@ -2033,6 +2041,7 @@ impl Model {
             langs,
             vad_on,
             vad_off,
+            vad_hangover,
         })
     }
 
@@ -2990,8 +2999,9 @@ impl<'m> Stream<'m> {
     }
 }
 
-/// Optional per-model VAD hysteresis thresholds (TZF7): `"vad_on"` / `"vad_off"` in [0, 1], with `vad_off <= vad_on`.
-fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32)> {
+/// Optional per-model VAD settings: hysteresis thresholds `"vad_on"` / `"vad_off"` in [0, 1], with `vad_off <= vad_on`
+/// (TZF7), and `"vad_hangover"`, whole 40 ms frames in 0..=[`VAD_HANGOVER_MAX`] (TZF9).
+fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32, usize)> {
     let parse_prob = |k: &str| -> R<Option<f32>> {
         match text.get(k) {
             Some(s) => {
@@ -3006,7 +3016,11 @@ fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32)> {
     if vad_off > vad_on {
         return Err(SETTING);
     }
-    Ok((vad_on, vad_off))
+    let vad_hangover = match text.get("vad_hangover") {
+        Some(s) => s.parse::<usize>().ok().filter(|&n| n <= VAD_HANGOVER_MAX).ok_or(SETTING)?,
+        None => 0,
+    };
+    Ok((vad_on, vad_off, vad_hangover))
 }
 
 /// Output frame range `(start, end)` for a Zapformer live chunk, omitting the 2 trailing frames that belong
@@ -3064,10 +3078,17 @@ mod tests {
 
     #[test]
     fn vad_thresholds_parse() {
-        assert_eq!(vad_thresholds(&map(&[])), Ok((0.5, 0.35)));
-        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.06")])), Ok((0.10, 0.06)));
-        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.20")])), Ok((0.20, 0.14)));
-        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.0"), ("vad_off", "0.0")])), Ok((0.0, 0.0)));
+        assert_eq!(vad_thresholds(&map(&[])), Ok((0.5, 0.35, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.06")])), Ok((0.10, 0.06, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.20")])), Ok((0.20, 0.14, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.0"), ("vad_off", "0.0")])), Ok((0.0, 0.0, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_hangover", "5")])), Ok((0.5, 0.35, 5)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.20"), ("vad_hangover", "0")])), Ok((0.20, 0.14, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_hangover", "25")])), Ok((0.5, 0.35, 25)));
+        assert!(vad_thresholds(&map(&[("vad_hangover", "26")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_hangover", "-1")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_hangover", "2.5")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_hangover", "")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.20")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_on", "-0.1")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_on", "1.5")])).is_err());
@@ -3181,6 +3202,38 @@ mod tests {
         let te = Tensors::parse(&b_exact).expect("TZF8 with exact pnc_slice parses");
         assert_eq!(te.pnc_slice, Some((expect_off, 8)));
         assert!(Model::from_bytes(&b_exact).is_err());
+    }
+
+    #[test]
+    fn tzf9_reads_like_tzf8_with_its_text_settings() {
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let mk = |magic: &[u8], pnc: Option<&[u8]>| {
+            let mut b = magic.to_vec();
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 cfg
+            b.extend_from_slice(&1u32.to_le_bytes()); // 1 text setting
+            push_str(&mut b, "vad_hangover");
+            push_str(&mut b, "5");
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 tensors
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 pieces
+            if let Some(p) = pnc {
+                b.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                b.extend_from_slice(p);
+            }
+            b
+        };
+        let b = mk(b"TZF9", Some(&[]));
+        let t = Tensors::parse(&b).expect("TZF9 parses");
+        assert_eq!(t.text.get("vad_hangover").map(String::as_str), Some("5"));
+        assert!(t.pnc_slice.is_none());
+        let b = mk(b"TZF9", Some(b"TPNC"));
+        let t = Tensors::parse(&b).expect("TZF9 with a PnC section parses");
+        assert!(t.pnc_slice.is_some());
+        // the PnC length field is required as in TZF8
+        assert!(Tensors::parse(&mk(b"TZF9", None)).is_err());
+        assert!(Tensors::parse(&mk(b"TZFA", Some(&[]))).is_err());
     }
 
     #[test]
@@ -3517,6 +3570,7 @@ mod tests {
             langs,
             vad_on: 0.5,
             vad_off: 0.35,
+            vad_hangover: 0,
         };
         // Frame 0 prefers token 1 over token 2; frame 1 prefers token 3.
         let enc = [0.0f32, 0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.8];

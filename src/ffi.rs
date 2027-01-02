@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn c_api_version_is_11() {
-        assert_eq!(tinyasr_version(), 11);
+        assert_eq!(tinyasr_version(), 12);
     }
 
     #[cfg(feature = "std")]

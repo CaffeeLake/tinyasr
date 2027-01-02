@@ -16,7 +16,7 @@ use crate::model::Token;
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, frozen_tail, is_abbrev_dot, longest_pause, open_end, without_context};
 use crate::text::{W, balance_quotes, cap, end_mark, ends_at, heard_until, is_end, norm, show_quotes, spans, trim_trail, units, words};
-use crate::vad::{CHUNK, VadState};
+use crate::vad::{CHUNK, SpeechGate, VadState};
 use crate::{Models, Word};
 
 /// Frames of silence that end a sentence with an end-of-turn head (3.0 s); without a head: 1.6 s (40 frames), as live.
@@ -34,12 +34,14 @@ const MAX_CTX: usize = (4 * SR / FR) as usize;
 pub struct Transcription<'m> {
     m: &'m Models,
     audio: Vec<f32>, // sliding window from `base_frame * FR` onward (may end with a partial frame before `finish`)
-    vf: Vec<bool>,   // speech flags per frame from `base_frame` onward (as far as needed; see `heard_to`)
+    vf: Vec<bool>,   // speech flags per frame from `base_frame` onward (as far as needed; see `heard_to`), with the
+                     // VAD hangover: what pieces, pauses and silence compression go by
+    vraw: Vec<bool>, // the same without the hangover: what word times go by
     base_frame: usize,
     total_samples: usize, // total samples pushed so far (excluding final zero-padding)
     audio_eof: bool,      // true after `finish()`
     vad: VadState,        // where the VAD is: its state, whether it's in speech, the global samples it has heard
-    vad_in: bool,
+    gate: SpeechGate,
     vad_done: usize,
     lang: usize, // its place among the model's languages
     beam: usize,
@@ -66,8 +68,8 @@ impl<'m> Transcription<'m> {
     pub fn new(m: &'m Models, lang: &str, beam: usize) -> Result<Transcription<'m>, String> {
         let lang = m.one_lang(lang)?;
         Ok(Transcription {
-            m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
-            vad: VadState::new(), vad_in: false, vad_done: 0,
+            m, audio: Vec::new(), vf: Vec::new(), vraw: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
+            vad: VadState::new(), gate: SpeechGate::default(), vad_done: 0,
             lang, beam: beam.clamp(1, crate::model::MAX_BEAM), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0, last_frozen: Vec::new(), rest: Vec::new(),
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
@@ -151,17 +153,19 @@ impl<'m> Transcription<'m> {
             if drop_f > 0 {
                 self.audio.drain(..drop_f * FR as usize);
                 self.vf.drain(..drop_f);
+                self.vraw.drain(..drop_f.min(self.vraw.len()));
                 self.base_frame += drop_f;
             }
         }
     }
 
-    /// The speech flags (per 40 ms frame, from p > vad_on until p <= vad_off, as live) up to global frame `to`:
+    /// The speech flags (per 40 ms frame, from p > vad_on until p <= vad_off and vad_hangover frames after, as live)
+    /// up to global frame `to`:
     /// the VAD goes on from where it stopped, so they are the same as heard all at once, and a long recording's first
     /// piece doesn't wait for all of it to be heard.
     fn heard_to(&mut self, to: usize) {
         let to = to.min(self.total_frames());
-        let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
+        let (vad_on, vad_off, hangover) = (self.m.asr.vad_on, self.m.asr.vad_off, self.m.asr.vad_hangover);
         let base_samp = self.base_frame * FR as usize;
         for f in self.base_frame + self.vf.len()..to {
             let end = (f + 1) * FR as usize;
@@ -171,10 +175,12 @@ impl<'m> Transcription<'m> {
                     break;
                 };
                 let p = self.m.vad.chunk(&mut self.vad, chunk);
-                self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
+                self.gate.chunk(p, vad_on, vad_off);
                 self.vad_done += CHUNK;
             }
-            self.vf.push(self.vad_in);
+            let v = self.gate.frame(hangover);
+            self.vf.push(v.held);
+            self.vraw.push(v.raw);
         }
     }
 
@@ -212,10 +218,10 @@ impl<'m> Transcription<'m> {
 
     /// The words out, timed by [`spans`] from the last word given out.
     fn out(&mut self, ws: &[W]) -> Vec<Word> {
-        let vf = &self.vf;
+        let vraw = &self.vraw; // word times by the thresholds alone: the hangover widens segments, not words
         let base = self.base_frame;
         let ws = units(ws.to_vec(), self.m.asr.langs[self.lang].units); // Khmer syllables, Chinese characters
-        let sp = spans(&ws, self.last_end, |f| usize::try_from(f).ok().and_then(|i| i.checked_sub(base)).and_then(|i| vf.get(i).copied()));
+        let sp = spans(&ws, self.last_end, |f| usize::try_from(f).ok().and_then(|i| i.checked_sub(base)).and_then(|i| vraw.get(i).copied()));
         if let Some(&(_, e)) = sp.last() {
             self.last_end = e as f64;
         }
@@ -739,6 +745,7 @@ mod tests {
         let total = 75usize;
         tr2.push(&vec![0.0; total * FR as usize]);
         tr2.vf = (0..total).map(|i| i < 10).collect();
+        tr2.vraw = tr2.vf.clone();
         tr2.vad_done = total * FR as usize;
         let _ = tr2.next();
         assert_eq!(tr2.open0, 50, "headless model should cut after 40 frames (1.6 s) of silence");

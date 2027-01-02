@@ -29,11 +29,13 @@ typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
 
-/* Version of the library (its API and the model files it reads): 11. Version 11: TZF8 model files with an optional
+/* Version of the library (its API and the model files it reads): 12. Version 12: TZF9 model files (TZF8 plus an
+ * optional per-model VAD hangover "vad_hangover": 40 ms frames a turn stays speech after the thresholds end it).
+ * Version 11: TZF8 model files with an optional
  * embedded `.tpnc` punctuation & capitalization model (applied automatically before tinypar). Version 10: one
  * language per recognition (no list, no start_lang, no "language" event; err on tinyasr_session_new /
  * tinyasr_file_new). Version 8: optional paragraph / line-break formatting via tinyasr_set_para (TPAR4 int4 model
- * files). Reads Silero VAD v5 or v6 and TZF8/TZF7 model files (TZF7 may set per-model VAD thresholds "vad_on" /
+ * files). Reads Silero VAD v5 or v6 and TZF9/TZF8/TZF7 model files (TZF7 may set per-model VAD thresholds "vad_on" /
  * "vad_off"), TZF6 files (whose languages carry their writing rules: timed units per character for Chinese, its own
  * sentence ends 。？！), TZF5 files (which may give the first token block to the first language alone, for a model
  * without English such as fr-de), TZF4 files (TZF3 plus a per-language decoder vector, so a dialect code shapes the

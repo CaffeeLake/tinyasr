@@ -79,13 +79,14 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
-/// Version of the library (its API and the model files it reads: 11 adds TZF8 with optional embedded `.tpnc`
-/// punctuation & capitalization models; 10 recognizes in exactly one language, given to [`Session::new`] /
+/// Version of the library (its API and the model files it reads: 12 adds TZF9, which may set a per-model VAD hangover
+/// `"vad_hangover"` (40 ms frames a turn stays speech after the thresholds end it); 11 adds TZF8 with optional
+/// embedded `.tpnc` punctuation & capitalization models; 10 recognizes in exactly one language, given to [`Session::new`] /
 /// [`Transcription::new`]; 9 added Zapformer `arch=1` + 2-layer causal gated Conv1d `dec_conv2_k` decoder support
 /// on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting, plus TZF7/6/5/4/3/2/1 and Silero VAD
 /// v5/v6); C: `tinyasr_version()`.
 pub fn version() -> u32 {
-    11
+    12
 }
 
 /// The place of the one language to recognize in among a model's `codes`. `lang` is one of the codes (any case, `_` or
@@ -269,7 +270,7 @@ impl Models {
         (self.asr.chunk * 20) as u32
     }
 
-    /// Whether the loaded `.tzf` model embeds a `.tpnc` punctuation & capitalization model (TZF8).
+    /// Whether the loaded `.tzf` model embeds a `.tpnc` punctuation & capitalization model (TZF8 / TZF9).
     pub fn has_pnc(&self) -> bool {
         self.asr.has_pnc()
     }
@@ -310,7 +311,7 @@ mod tests {
 
     #[test]
     fn library_version_is_11() {
-        assert_eq!(crate::version(), 11);
+        assert_eq!(crate::version(), 12);
     }
 
     #[test]

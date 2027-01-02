@@ -17,7 +17,7 @@ use crate::model::Token;
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
 use crate::text::{W, balance_quotes, cap, end_mark, ends_at, is_end, norm, show_quotes, since, spans, split_word, trim_trail, units, words};
-use crate::vad::{CHUNK, VadState};
+use crate::vad::{CHUNK, SpeechGate, VadState};
 use crate::{Event, Models, Options, Word};
 
 pub(crate) const SR: i64 = 16000;
@@ -66,7 +66,8 @@ pub struct Session<'m> {
     stoks: Vec<Token>,
     pending: Vec<f32>, // input not making a whole frame yet
     aud: Vec<f32>,     // kept audio, whole frames
-    vf: Vec<bool>,     // their voiced flags
+    vf: Vec<bool>,     // their voiced flags, with the VAD hangover (segments: compression, pauses, ends)
+    vraw: Vec<bool>,   // the same without it (timing: word times, sound onsets)
     last_end: f64,     // end of the last committed word (s)
     aud0: i64,         // sample of aud[0]
     pos: i64,          // samples received (whole frames)
@@ -80,7 +81,7 @@ pub struct Session<'m> {
     quiet: i64,
     vbuf: Vec<f32>,
     vst: VadState,
-    v_on: bool,
+    gate: SpeechGate,
     spoke: bool,
     eou: bool,
     turn0: i64,
@@ -122,6 +123,7 @@ impl<'m> Session<'m> {
             pending: Vec::new(),
             aud: Vec::new(),
             vf: Vec::new(),
+            vraw: Vec::new(),
             last_end: 0.0,
             aud0: 0,
             pos: 0,
@@ -135,7 +137,7 @@ impl<'m> Session<'m> {
             quiet: 0,
             vbuf: Vec::new(),
             vst: VadState::new(),
-            v_on: false,
+            gate: SpeechGate::default(),
             spoke: false,
             eou: false,
             turn0: 0,
@@ -262,7 +264,7 @@ impl<'m> Session<'m> {
         let mut ws: Vec<W> = ws.iter().zip(texts).map(|(w, text)| W { w: text, ..w.clone() }).collect();
         ws = units(ws, self.m.asr.langs[self.lang].units);
         // a word may stay on screen longer than its audio is kept: the frames dropped were quiet
-        let sp = spans(&ws, from, |f| if f < f0 { Some(false) } else { self.vf.get((f - f0) as usize).copied() });
+        let sp = spans(&ws, from, |f| if f < f0 { Some(false) } else { self.vraw.get((f - f0) as usize).copied() });
         ws.into_iter().zip(sp).map(|(w, (start, end))| Word { text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
     }
 
@@ -279,6 +281,14 @@ impl<'m> Session<'m> {
         (&self.aud[i * FR as usize..j * FR as usize], &self.vf[i.min(nv)..j.min(nv)])
     }
 
+    /// Frames of speech in [a, b) of the kept buffer by the thresholds alone (no hangover); clamped as `frames`.
+    fn spoken(&self, a: i64, b: i64) -> usize {
+        let f0 = self.aud0 / FR;
+        let (na, nv) = (self.aud.len() / FR as usize, self.vraw.len());
+        let (i, j) = ((a - f0) as usize, ((b - f0) as usize).min(na));
+        self.vraw[i.min(nv)..j.min(nv)].iter().filter(|v| **v).count()
+    }
+
     /// Samples [a, b) from the kept buffer.
     fn audio(&self, a: i64, b: i64) -> &[f32] {
         let lo = (a - self.aud0).clamp(0, self.aud.len() as i64) as usize;
@@ -290,6 +300,7 @@ impl<'m> Session<'m> {
     fn drop_front(&mut self, k: usize) {
         self.aud.drain(..k * FR as usize);
         self.vf.drain(..k.min(self.vf.len()));
+        self.vraw.drain(..k.min(self.vraw.len()));
         self.aud0 += k as i64 * FR;
     }
 
@@ -455,7 +466,7 @@ impl<'m> Session<'m> {
             open = keep;
         }
         if wrote {
-            self.heard = self.frames(a, b).1.iter().filter(|v| **v).count();
+            self.heard = self.spoken(a, b);
         }
         self.sure = open.iter().filter(|w| near(w, &prev)).cloned().collect();
         let lang_info = &self.m.asr.langs[self.lang];
@@ -753,15 +764,16 @@ impl<'m> Session<'m> {
                 }
             }
         }
-        // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off
+        // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off, held for vad_hangover frames after
         let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
         self.vbuf.extend_from_slice(&f);
         while self.vbuf.len() >= CHUNK {
             let p = self.m.vad.chunk(&mut self.vst, &self.vbuf[..CHUNK]);
             self.vbuf.drain(..CHUNK);
-            self.v_on = p > vad_on || (self.v_on && p > vad_off);
+            self.gate.chunk(p, vad_on, vad_off);
         }
-        let voiced = self.v_on;
+        let v = self.gate.frame(self.m.asr.vad_hangover);
+        let voiced = v.held;
         // end of utterance: the end-of-turn head at 0.24 s of silence (it was trained on 0-0.5 s of silence after the
         // speech), from a second pass over the turn so far (<= 30 s); ended at P > 0.5, frozen at 0.48 s of silence so
         // the re-decode hears the word's end (speech before that cancels it); a "no" is asked again at 0.48 s; or
@@ -820,6 +832,7 @@ impl<'m> Session<'m> {
         }
         self.quiet = if voiced { 0 } else { self.quiet + 1 };
         self.vf.push(voiced);
+        self.vraw.push(v.raw);
         if voiced {
             self.full_dirty = true;
         }
@@ -830,7 +843,7 @@ impl<'m> Session<'m> {
         let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
         // not on the first moments of a sound: the model guesses whole words from 40 ms of it;
         // also skip mid-silence refreshes once EOU already fired and is waiting to freeze at q == 12
-        let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
+        let onset = v.raw && self.vraw.iter().rev().take(ONSET).any(|r| !r);
         if !self.eou
             && should_redecode(
                 self.full_dirty,
