@@ -705,8 +705,12 @@ fn starts_lowercase(s: &str) -> bool {
 }
 
 /// Whether `word` followed by optional `next` ends a sentence for paragraphing.
+/// The closing marks after the end are skipped, as the model files write them too ("lang.K.quotes": “ closes a Czech and
+/// Slovak quote), and the Chinese and Japanese ones.
 fn is_sentence_boundary(word: &str, next: Option<&str>) -> bool {
-    let t = word.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '»' | '”' | ')' | ']'));
+    let t = word.trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | '»' | '”' | '“' | '’' | '‘' | ')' | ']' | '」' | '』' | '》' | '〉' | '】' | '）')
+    });
     if t.ends_with("...") || t.ends_with('…') {
         return false;
     }
@@ -1174,6 +1178,21 @@ mod tests {
             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
+    }
+
+    /// A sentence that ends in a closing quote or bracket ends, whichever marks its language closes with.
+    #[test]
+    fn sentence_ends_inside_closing_marks() {
+        for w in ["konec.»", "koniec.”", "konec.“", "konec?“", "end.’", "好。」", "好？』", "好！）"] {
+            assert!(is_sent_end(w), "{w}");
+        }
+        for w in ["konec“", "konec...“", "「好」", "“"] {
+            assert!(!is_sent_end(w), "{w}");
+        }
+        let ws: Vec<Word> = "Řekl: „To je konec.“ Potom odešel.".split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect();
+        assert_eq!(ParaState::split_texts(&ws), ["Řekl: „To je konec.“", "Potom odešel."]);
+        let zh: Vec<Word> = "他说：「好。」 然后走了。".split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect();
+        assert_eq!(ParaState::split_texts(&zh), ["他说：「好。」", "然后走了。"]);
     }
 
     #[test]
