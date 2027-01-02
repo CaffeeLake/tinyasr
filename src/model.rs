@@ -8,7 +8,7 @@
 //!   as icefall's `streaming_forward` and the sherpa-onnx export do.
 
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1160,10 +1160,212 @@ pub struct Token {
 }
 
 
+/// Bitmask of languages (`n_langs <= 256`): bit `k` is set iff language `k` may emit the row.
+type Langs = [u64; 4];
+
+#[inline(always)]
+fn has_lang(m: &Langs, k: usize) -> bool {
+    (m[k / 64] >> (k % 64)) & 1 != 0
+}
+
+struct Block {
+    mask: Langs,             // unmerged blocks: languages using every row in `ids`
+    ids: Vec<u32>,
+    lin: Linear,
+    sig: Option<Vec<Langs>>, // merged block only: per-row allowed-language bitmask
+}
+
+/// Joiner output rows stored once, grouped by the set of languages allowed to emit each row.
+/// Memory never multiplies by `n_langs`, and decoding only runs the blocks a language uses.
+struct JoinerOut {
+    blocks: Vec<Block>,
+    n: usize,
+}
+
+/// One language's view of [`JoinerOut`], built once per decode call.
+struct LangOut<'a> {
+    ids: Vec<u32>,
+    parts: Vec<(&'a Block, Option<Vec<u32>>)>, // `Some(pos)` selects positions inside a merged block
+}
+
+impl LangOut<'_> {
+    fn apply(&self, x: &[f32], m: usize) -> Vec<f32> {
+        if let [(b, None)] = self.parts.as_slice() {
+            return b.lin.apply(x, m);
+        }
+        if m == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(m * self.ids.len());
+        if m == 1 {
+            for (b, keep) in &self.parts {
+                let lg = b.lin.apply(x, 1);
+                match keep {
+                    None => out.extend_from_slice(&lg),
+                    Some(pos) => out.extend(pos.iter().map(|&j| lg[j as usize])),
+                }
+            }
+            return out;
+        }
+        let pouts: Vec<(Vec<f32>, usize)> = self.parts.iter().map(|(b, _)| (b.lin.apply(x, m), b.ids.len())).collect();
+        for r in 0..m {
+            for ((lg, stride), (_, keep)) in pouts.iter().zip(&self.parts) {
+                let row = &lg[r * stride..(r + 1) * stride];
+                match keep {
+                    None => out.extend_from_slice(row),
+                    Some(pos) => out.extend(pos.iter().map(|&j| row[j as usize])),
+                }
+            }
+        }
+        out
+    }
+}
+
+fn build_joiner_subset(jw: &Result<Ints<'_>, Vec<f32>>, jb: &[f32], ids: &[u32], jdim: usize) -> Linear {
+    let lw = match jw {
+        Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
+        Err(jw) => {
+            let mut rows = Vec::with_capacity(ids.len() * jdim);
+            for &i in ids {
+                rows.extend_from_slice(&jw[i as usize * jdim..(i as usize + 1) * jdim]);
+            }
+            Weight::F32(Packed::from_rows(&rows, ids.len(), jdim))
+        }
+    };
+    let b = ids.iter().map(|&i| jb[i as usize]).collect();
+    Linear { w: lw, b: Some(b) }
+}
+
+impl JoinerOut {
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        n: usize,
+        vocab: usize,
+        jdim: usize,
+        shared: usize,
+        size: usize,
+        first_all: bool,
+        langs: &[LangInfo],
+        pieces: &[String],
+        jw: &Result<Ints<'_>, Vec<f32>>,
+        jb: &[f32],
+    ) -> R<JoinerOut> {
+        let total = n.checked_mul(size).and_then(|ns| shared.checked_add(ns)).ok_or(SHAPE)?;
+        if n == 0 || n > 256 || langs.len() != n || shared + size == 0 || total > vocab || u32::try_from(total).is_err() {
+            return Err(SHAPE);
+        }
+        let mut all: Langs = [0; 4];
+        let mut owners: BTreeMap<char, Langs> = BTreeMap::new();
+        for (k, l) in langs.iter().enumerate() {
+            all[k / 64] |= 1u64 << (k % 64);
+            for c in l.own.chars() {
+                owners.entry(c).or_default()[k / 64] |= 1u64 << (k % 64);
+            }
+        }
+        let sig = |i: usize| -> Langs {
+            let mut m = if i < shared || (first_all && i < shared + size) {
+                all
+            } else {
+                let k = (i - shared) / size;
+                let mut b = [0u64; 4];
+                b[k / 64] = 1u64 << (k % 64);
+                b
+            };
+            if !owners.is_empty() {
+                if let Some(p) = pieces.get(i) {
+                    for c in p.chars() {
+                        if let Some(o) = owners.get(&c) {
+                            for w in 0..4 {
+                                m[w] &= o[w];
+                            }
+                        }
+                    }
+                }
+            }
+            m
+        };
+        if sig(0) != all {
+            return Err(SHAPE); // the blank (0) is every language's first output
+        }
+
+        let mut by: BTreeMap<Langs, Vec<u32>> = BTreeMap::new();
+        for i in 0..total {
+            let m = sig(i);
+            if m != [0; 4] {
+                by.entry(m).or_default().push(i as u32);
+            }
+        }
+        let mut groups: Vec<(Langs, Vec<u32>)> = by.into_iter().collect();
+        groups.sort_by_key(|(_, g)| g[0]); // the blank's group (starting with 0) first
+
+        let rows: usize = groups.iter().map(|(_, g)| g.len()).sum();
+        let padded: usize = groups.iter().map(|(_, g)| g.len().next_multiple_of(16)).sum();
+        let merge = groups.len() > 64 || padded > 2 * rows.next_multiple_of(16);
+        let blocks = if merge {
+            let mut ids: Vec<u32> = groups.into_iter().flat_map(|(_, g)| g).collect();
+            ids.sort_unstable();
+            let row_sigs: Vec<Langs> = ids.iter().map(|&i| sig(i as usize)).collect();
+            let lin = build_joiner_subset(jw, jb, &ids, jdim);
+            vec![Block { mask: [0; 4], ids, lin, sig: Some(row_sigs) }]
+        } else {
+            groups
+                .into_iter()
+                .map(|(mask, ids)| Block {
+                    lin: build_joiner_subset(jw, jb, &ids, jdim),
+                    mask,
+                    ids,
+                    sig: None,
+                })
+                .collect()
+        };
+        Ok(JoinerOut { blocks, n })
+    }
+
+    fn lang(&self, k: usize) -> LangOut<'_> {
+        assert!(k < self.n);
+        let mut ids = Vec::new();
+        let mut parts = Vec::new();
+        for b in &self.blocks {
+            match &b.sig {
+                None => {
+                    if has_lang(&b.mask, k) {
+                        ids.extend_from_slice(&b.ids);
+                        parts.push((b, None));
+                    }
+                }
+                Some(row_sigs) => {
+                    let mut keep = Vec::new();
+                    for (j, s) in row_sigs.iter().enumerate() {
+                        if has_lang(s, k) {
+                            keep.push(j as u32);
+                            ids.push(b.ids[j]);
+                        }
+                    }
+                    if !keep.is_empty() {
+                        let filter = (keep.len() != b.ids.len()).then_some(keep);
+                        parts.push((b, filter));
+                    }
+                }
+            }
+        }
+        LangOut { ids, parts }
+    }
+
+    fn ids_opt(&self, k: usize) -> Option<Vec<u32>> {
+        (k < self.n).then(|| self.lang(k).ids)
+    }
+
+    #[cfg(test)]
+    fn padded_rows(&self) -> usize {
+        self.blocks.iter().map(|b| b.lin.n().next_multiple_of(16)).sum()
+    }
+}
+
 struct Joiner {
     enc: Linear,
     dec: Linear,
-    out: Vec<(Linear, Vec<u32>)>, // per language: output rows of the allowed ids (shared + English + own), the ids
+    out: JoinerOut,
 }
 
 /// End-of-turn head (eou_head.py): P(the speaker has finished) from the second pass's last `HEAD_K` encoder frames
@@ -1753,42 +1955,10 @@ impl Model {
             data => Err(data.f32(&jd)),
         };
         let jb = w.vec("joiner.output_linear.bias", vocab)?;
-        let (shared, size) = (shared as u32, size as u32);
         // "first_block_all" (TZF5, 2026-11-23, fr-de): 0 = block 0 is the first language's own, not English for every
         // language (the fr-de model has no English block: its de must not write fr pieces); absent or 1: as before
         let first_all = w.cfg.get("first_block_all").is_none_or(|&v| v != 0);
-        let out = (0..n as u32)
-            .map(|k| {
-                // shared block + English + the language's own block; a piece with a letter another language owns (ґ:
-                // Ukrainian; TZF6 Chinese: zh owns the Simplified-only characters, zh_tw the Traditional-only ones, so
-                // each code writes one script) only for the languages that own it
-                let mine: BTreeSet<char> = langs[k as usize].own.chars().collect();
-                let theirs: BTreeSet<char> = langs.iter().flat_map(|l| l.own.chars()).filter(|c| !mine.contains(c)).collect();
-                let first = if first_all || k == 0 { shared + size } else { shared };
-                let mut ids: Vec<u32> = (0..first).collect();
-                if k != 0 {
-                    ids.extend(shared + k * size..shared + (k + 1) * size);
-                }
-                if !theirs.is_empty() {
-                    ids.retain(|&i| !w.pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
-                }
-                let lw = match &jw {
-                    Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
-                    Err(jw) => {
-                        let mut rows = Vec::with_capacity(ids.len() * jdim);
-                        for &i in &ids {
-                            rows.extend_from_slice(&jw[i as usize * jdim..(i as usize + 1) * jdim]);
-                        }
-                        Weight::F32(Packed::from_rows(&rows, ids.len(), jdim))
-                    }
-                };
-                let b = ids.iter().map(|&i| jb[i as usize]).collect();
-                (Linear { w: lw, b: Some(b) }, ids)
-            })
-            .collect::<Vec<_>>();
-        if out.iter().any(|(_, ids)| ids.first() != Some(&0)) {
-            return Err(SHAPE); // the blank (0) is every language's first output
-        }
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, first_all, &langs, &w.pieces, &jw, &jb)?;
         let joiner = Joiner { enc, dec: w.linear("joiner.decoder_proj", true, Some(jdim), dec_dim)?, out };
         let dur = if w.has("joiner.duration_linear.weight") { Some(w.linear("joiner.duration_linear", true, None, jdim)?) } else { None };
         if dur.as_ref().is_some_and(|d| d.n() < 2) {
@@ -2153,7 +2323,8 @@ impl Model {
         }
         let ep = self.joiner.enc.apply(enc, t);
         let jd = self.joiner.enc.n();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let mut toks = Vec::new();
         let mut h = vec![0.0; jd];
         for i in 0..t {
@@ -2177,14 +2348,14 @@ impl Model {
 
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
     pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
-        let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+        let ids = self.joiner.out.ids_opt(lang)?;
+        crate::context::ContextGraph::from_sources(&self.pieces, &ids, sources, score)
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
-        let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+        let ids = self.joiner.out.ids_opt(lang)?;
+        crate::context::ContextGraph::from_phrases(&self.pieces, &ids, phrases, score)
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
@@ -2205,7 +2376,8 @@ impl Model {
         }
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // (score, hyp, output index, token logp)
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
         for i in 0..t {
@@ -2274,7 +2446,8 @@ impl Model {
     ) -> Vec<Token> {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let lsm_into = |v: &[f32], dst: &mut Vec<f32>| {
             let m = v.iter().cloned().fold(f32::MIN, f32::max);
             let lse = crate::kernels::log_sum_exp(v, m);
@@ -2421,7 +2594,8 @@ impl Model {
     fn greedy_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, dec: &mut Decoding, frame0: u32) -> Vec<Token> {
         let ep = self.joiner.enc.apply(enc, t);
         let jd = self.joiner.enc.n();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let mut toks = Vec::new();
         let mut h = vec![0.0; jd];
         let argmax = |v: &[f32], from: usize| (from..v.len()).fold(from, |a, j| if v[j] > v[a] { j } else { a });
@@ -2971,5 +3145,209 @@ mod tests {
         }
         bad.extend_from_slice(&0u32.to_le_bytes());
         assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    fn ref_lang_allowed_ids(k: usize, shared: usize, size: usize, first_all: bool, langs: &[LangInfo], pieces: &[String]) -> Vec<u32> {
+        use alloc::collections::BTreeSet;
+        let mine: BTreeSet<char> = langs[k].own.chars().collect();
+        let theirs: BTreeSet<char> = langs.iter().flat_map(|l| l.own.chars()).filter(|c| !mine.contains(c)).collect();
+        let first = if first_all || k == 0 { shared + size } else { shared };
+        let mut ids: Vec<u32> = (0..first as u32).collect();
+        if k != 0 {
+            ids.extend((shared + k * size) as u32..(shared + (k + 1) * size) as u32);
+        }
+        if !theirs.is_empty() {
+            ids.retain(|&i| !pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
+        }
+        ids
+    }
+
+    fn assert_logits_match_by_id(out: &JoinerOut, k: usize, jw: &Result<Ints<'_>, Vec<f32>>, jb: &[f32], jdim: usize, x: &[f32], m: usize) {
+        let lo = out.lang(k);
+        assert_eq!(lo.ids.first(), Some(&0));
+        let ref_lin = build_joiner_subset(jw, jb, &lo.ids, jdim);
+        let got = lo.apply(x, m);
+        let expected = ref_lin.apply(x, m);
+        assert_eq!(got.len(), expected.len());
+        let mut got_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut exp_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let n = lo.ids.len();
+        for (j, &id) in lo.ids.iter().enumerate() {
+            got_map.insert(id, (0..m).map(|r| got[r * n + j].to_bits()).collect());
+            exp_map.insert(id, (0..m).map(|r| expected[r * n + j].to_bits()).collect());
+        }
+        assert_eq!(got_map, exp_map);
+    }
+
+    fn sample_i8(vocab: usize, jdim: usize) -> (Result<Ints<'static>, Vec<f32>>, Vec<f32>) {
+        let raw: Vec<u8> = (0..vocab * jdim).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let scale: Vec<f32> = (0..vocab).map(|r| 0.01 * (1 + (r % 5)) as f32).collect();
+        let jb: Vec<f32> = (0..vocab).map(|r| r as f32 * 0.001).collect();
+        (Ok(Ints { bits: 8, group: jdim, row: jdim, scale, raw: Cow::Owned(raw) }), jb)
+    }
+
+    fn sample_f32(vocab: usize, jdim: usize) -> (Result<Ints<'static>, Vec<f32>>, Vec<f32>) {
+        let w: Vec<f32> = (0..vocab * jdim).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+        let jb: Vec<f32> = (0..vocab).map(|r| r as f32 * 0.1).collect();
+        (Err(w), jb)
+    }
+
+    #[test]
+    fn joiner_out_groups_shared_rows_once() {
+        let (n, shared, size, jdim) = (4usize, 32usize, 16usize, 16usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("p{i}")).collect();
+
+        let langs_same = vec![LangInfo::new("a"), LangInfo::new("b"), LangInfo::new("c")];
+        let out_same = JoinerOut::build(3, vocab, jdim, shared, 0, true, &langs_same, &pieces, &jw, &jb).unwrap();
+        assert_eq!(out_same.blocks.len(), 1);
+        assert!(out_same.blocks[0].sig.is_none());
+        assert_eq!(out_same.lang(0).parts.len(), 1);
+
+        let langs = (0..n).map(|_| LangInfo::new("l")).collect::<Vec<_>>();
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        let stored_rows: usize = out.blocks.iter().map(|b| b.ids.len()).sum();
+        assert_eq!(stored_rows, vocab);
+        assert_eq!(out.blocks.len(), n);
+        assert!(out.blocks.iter().all(|b| b.sig.is_none()));
+        assert_eq!(out.lang(0).parts.len(), 1);
+        assert_eq!(out.lang(1).parts.len(), 2);
+        assert!(out.ids_opt(n).is_none());
+    }
+
+    #[test]
+    fn joiner_out_short_rows_merge_bounds_padded_memory() {
+        let (n, shared, size, jdim) = (256usize, 1usize, 1usize, 256usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_i8(vocab, jdim);
+        let pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("t{i}")).collect();
+        let langs: Vec<LangInfo> = (0..n).map(|_| LangInfo::new("l")).collect();
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        assert_eq!(out.blocks.len(), 1);
+        assert!(out.blocks[0].sig.is_some());
+        assert!(out.padded_rows() <= 2 * vocab.next_multiple_of(16));
+        assert_eq!(out.padded_rows(), vocab.next_multiple_of(16));
+
+        let (n2, v2) = (20usize, 1 + 20);
+        let (jw2, jb2) = sample_i8(v2, 16);
+        let pieces2: Vec<String> = (0..v2).map(|i| alloc::format!("q{i}")).collect();
+        let langs2: Vec<LangInfo> = (0..n2).map(|_| LangInfo::new("l")).collect();
+        let out2 = JoinerOut::build(n2, v2, 16, 1, 1, true, &langs2, &pieces2, &jw2, &jb2).unwrap();
+        assert_eq!(out2.blocks.len(), 1);
+        assert!(out2.blocks[0].sig.is_some());
+        assert_eq!(out2.padded_rows(), v2.next_multiple_of(16));
+    }
+
+    #[test]
+    fn joiner_out_matches_legacy_ids_and_logits_i8() {
+        let jdim = 16usize;
+        let x: Vec<f32> = (0..3 * jdim).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect();
+        for first_all in [true, false] {
+            let (n, shared, size) = (4usize, 40usize, 20usize);
+            let vocab = shared + n * size;
+            let (jw, jb) = sample_i8(vocab, jdim);
+            let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("t{i}")).collect();
+            let mut langs = (0..n).map(|_| LangInfo::new("l")).collect::<Vec<_>>();
+            langs[0].own.push('ґ');
+            langs[0].own.push('★');
+            langs[1].own.push('ё');
+            langs[2].own.push('★');
+            langs[3].own.push('ї');
+            pieces[5].push('ґ');
+            pieces[6].push('ё');
+            pieces[7].push('★');
+            pieces[8].push('ї');
+            pieces[9].push_str("ґї");
+            pieces.truncate(vocab - 2);
+            let out = JoinerOut::build(n, vocab, jdim, shared, size, first_all, &langs, &pieces, &jw, &jb).unwrap();
+            for k in 0..n {
+                let mut got_ids = out.lang(k).ids;
+                got_ids.sort_unstable();
+                assert_eq!(got_ids, ref_lang_allowed_ids(k, shared, size, first_all, &langs, &pieces));
+                assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 1);
+                assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 3);
+            }
+        }
+        let (n, shared, size) = (80usize, 96usize, 1usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_i8(vocab, jdim);
+        let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("m{i}")).collect();
+        let mut langs = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut l = LangInfo::new("l");
+            let ch = char::from_u32(0xE000 + k as u32).unwrap();
+            l.own.push(ch);
+            pieces[1 + k].push(ch);
+            langs.push(l);
+        }
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        assert_eq!(out.blocks.len(), 1);
+        assert!(out.blocks[0].sig.is_some());
+        for k in [0usize, 1, 39, 79] {
+            let mut got_ids = out.lang(k).ids;
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, ref_lang_allowed_ids(k, shared, size, true, &langs, &pieces));
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 1);
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 3);
+        }
+    }
+
+    #[test]
+    fn joiner_out_matches_legacy_ids_and_logits_f32() {
+        let jdim = 16usize;
+        let x: Vec<f32> = (0..3 * jdim).map(|i| (i as f32) * 0.05).collect();
+        let (n, shared, size) = (3usize, 0usize, 24usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("f{i}")).collect();
+        let mut langs = (0..n).map(|_| LangInfo::new("l")).collect::<Vec<_>>();
+        langs[0].own.push('ґ');
+        langs[1].own.push('ё');
+        pieces[2].push('ё');
+        pieces[3].push('ґ');
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        for k in 0..n {
+            let mut got_ids = out.lang(k).ids;
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, ref_lang_allowed_ids(k, shared, size, true, &langs, &pieces));
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 1);
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 3);
+        }
+        let (n2, shared2, size2) = (70usize, 8usize, 1usize);
+        let vocab2 = shared2 + n2 * size2;
+        let (jw2, jb2) = sample_f32(vocab2, jdim);
+        let pieces2: Vec<String> = (0..vocab2).map(|i| alloc::format!("g{i}")).collect();
+        let langs2: Vec<LangInfo> = (0..n2).map(|_| LangInfo::new("l")).collect();
+        let out2 = JoinerOut::build(n2, vocab2, jdim, shared2, size2, false, &langs2, &pieces2, &jw2, &jb2).unwrap();
+        assert_eq!(out2.blocks.len(), 1);
+        assert!(out2.blocks[0].sig.is_some());
+        for k in [0usize, 1, 35, 69] {
+            let mut got_ids = out2.lang(k).ids;
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, ref_lang_allowed_ids(k, shared2, size2, false, &langs2, &pieces2));
+            assert_logits_match_by_id(&out2, k, &jw2, &jb2, jdim, &x, 1);
+            assert_logits_match_by_id(&out2, k, &jw2, &jb2, jdim, &x, 3);
+        }
+    }
+
+    #[test]
+    fn joiner_out_rejects_filtered_blank_and_bad_dims() {
+        let jdim = 16usize;
+        let vocab = 8usize;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let mut langs = vec![LangInfo::new("a"), LangInfo::new("b")];
+        langs[1].own.push('ё');
+        let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("p{i}")).collect();
+        pieces[0].push('ё');
+        assert!(JoinerOut::build(2, vocab, jdim, 4, 2, true, &langs, &pieces, &jw, &jb).is_err());
+        let plain_pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("p{i}")).collect();
+        let plain_langs = vec![LangInfo::new("a"), LangInfo::new("b")];
+        assert!(JoinerOut::build(2, vocab, jdim, 0, 4, false, &plain_langs, &plain_pieces, &jw, &jb).is_err());
+        assert!(JoinerOut::build(1, vocab, jdim, 0, 4, false, &plain_langs[..1], &plain_pieces, &jw, &jb).is_ok());
+        assert!(JoinerOut::build(0, vocab, jdim, 4, 0, true, &[], &plain_pieces, &jw, &jb).is_err());
+        assert!(JoinerOut::build(2, vocab, jdim, 4, 3, true, &plain_langs, &plain_pieces, &jw, &jb).is_err());
+        let too_many: Vec<LangInfo> = (0..257).map(|_| LangInfo::new("l")).collect();
+        assert!(JoinerOut::build(257, 300, jdim, 1, 1, true, &too_many, &[], &jw, &jb).is_err());
     }
 }
