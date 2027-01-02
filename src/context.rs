@@ -64,7 +64,8 @@ impl ContextGraph {
         pieces: &[String], vocabs: &[Vec<u32>], phrases: &[&str], score: f32, lang: &str,
     ) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score.min(MAX_CONTEXT_SCORE) } else { DEFAULT_CONTEXT_SCORE };
-        let bpe = BpeEncoder::new(pieces, vocabs);
+        let mut bpe = BpeEncoder::new(pieces, vocabs);
+        bpe.mandarin = is_mandarin(lang);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
             let hint = normalize_hint(raw, lang);
@@ -257,6 +258,7 @@ struct BpeEncoder<'a> {
     pieces: &'a [String],
     vocabs: Vec<Vec<u32>>, // each sorted by piece text
     vocab_size: usize,
+    mandarin: bool,
 }
 
 impl<'a> BpeEncoder<'a> {
@@ -270,17 +272,21 @@ impl<'a> BpeEncoder<'a> {
             ids.sort_unstable_by_key(|&id| (text(id), id));
             ids
         };
-        BpeEncoder { pieces, vocabs: vocabs.iter().map(sorted).collect(), vocab_size: pieces.len().max(1) }
+        BpeEncoder { pieces, vocabs: vocabs.iter().map(sorted).collect(), vocab_size: pieces.len().max(1), mandarin: false }
     }
 
-    /// Encode a single word (prepends SentencePiece `▁`) in the first vocabulary that has all its characters, or `None`.
+    /// Encode a single word (prepends SentencePiece `▁`, except pure-Han words in Mandarin)
+    /// in the first vocabulary that has all its characters, or `None`.
     fn encode_word(&self, word: &str) -> Option<Vec<u32>> {
         // over 200 characters are over the 12 tokens of a phrase anyway, and merging takes the square of the length
         if word.is_empty() || word.chars().nth(200).is_some() {
             return None;
         }
         let mut s = String::with_capacity(word.len() + 3);
-        s.push('▁');
+        // Mandarin phrases can occur mid-sentence without a SentencePiece word boundary.
+        if !self.mandarin || !word.chars().all(is_han) {
+            s.push('▁');
+        }
         s.push_str(word);
         self.vocabs.iter().find_map(|ids| self.merge(ids, &s))
     }
@@ -321,7 +327,8 @@ pub fn extract_phrases(
     if max_phrases == 0 || sources.is_empty() || pieces.is_empty() {
         return Vec::new();
     }
-    let bpe = BpeEncoder::new(pieces, vocabs);
+    let mut bpe = BpeEncoder::new(pieces, vocabs);
+    bpe.mandarin = is_mandarin(lang);
     let mut best: BTreeMap<String, (String, f32)> = BTreeMap::new(); // lower_key -> (display_form, score)
 
     let mut add_cand = |key: String, display: String, score: f32| match best.get_mut(&key) {
@@ -415,6 +422,14 @@ pub fn extract_phrases(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked.truncate(max_phrases);
     ranked.into_iter().map(|(display, _)| display).collect()
+}
+
+fn is_mandarin(lang: &str) -> bool {
+    lang.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("zh"))
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
 }
 
 /// Match the Persian vocabulary even when a hint was typed with an Arabic keyboard.
@@ -900,5 +915,31 @@ mod tests {
         // Arabic keeps its own letters (no Persian folding).
         let ar = ContextGraph::from_phrases(&pieces, &vocabs, &["كيش"], 1.0, "ar").unwrap();
         assert_eq!(ar.delta(0, ki_ar), 1.0);
+    }
+
+    #[test]
+    fn mandarin_han_matches_without_leading_space() {
+        let pieces = ["<blk>", "▁", "林", "岚", "▁g", "▁go", "2", "臺", "灣"].map(String::from);
+        let vocabs = [(1..pieces.len() as u32).collect()];
+        let mut enc = BpeEncoder::new(&pieces, &vocabs);
+        assert_eq!(enc.encode_word("林岚"), Some(vec![1, 2, 3]));
+        enc.mandarin = true;
+        assert_eq!(enc.encode_word("林岚"), Some(vec![2, 3]));
+        assert_eq!(enc.encode_word("go"), Some(vec![5]));
+        assert_eq!(enc.encode_word("林2"), Some(vec![1, 2, 6]));
+
+        for lang in ["zh", "zh-Hans", "zh-Hant"] {
+            let graph = ContextGraph::from_phrases(&pieces, &vocabs, &["林岚", "臺灣"], 1.0, lang).unwrap();
+            let (state, first) = graph.step(0, 2); // bare "林" without leading "▁"
+            let (end, second) = graph.step(state, 3); // "岚"
+            assert_eq!(first + second + graph.finalize(end), 2.0, "{lang} 林岚");
+            let (state, first) = graph.step(0, 7); // bare "臺"
+            let (end, second) = graph.step(state, 8); // "灣"
+            assert_eq!(first + second + graph.finalize(end), 2.0, "{lang} 臺灣");
+        }
+
+        // Non-Mandarin languages keep the leading "▁" boundary.
+        let en = ContextGraph::from_phrases(&pieces, &vocabs, &["林岚"], 1.0, "en").unwrap();
+        assert_eq!(en.step(0, 2).1, 0.0);
     }
 }
