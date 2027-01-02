@@ -215,7 +215,7 @@ onmessage = async ev => {
       x.tinyasr_file_free(f);
       postMessage({ type: "filedone", rtf: (performance.now() - t) / 1000 / totalSec, lang });
     }
-  } catch (err) { postMessage({ type: "error", text: String(err && err.stack || err) }); }
+  } catch (err) { postMessage({ type: "error", request: m.type, file: m.file, text: String(err && err.stack || err) }); }
 };
 </script>
 
@@ -505,7 +505,9 @@ function getModel(i) {
   const M = MODELS[i];
   if (loaded[M.file]) return Promise.resolve();
   if (loading[M.file]) return loading[M.file].p;
-  let done; const p = new Promise(r => done = r); loading[M.file] = { p, done };
+  let resolve, reject;
+  const p = new Promise((res, rej) => { resolve = res; reject = rej; }).finally(() => delete loading[M.file]);
+  loading[M.file] = { p, resolve, reject };
   (async () => {
     const dl = $("dl"); dl.hidden = false;
     const show = (a, b) => dl.innerHTML = `Downloading the ${esc(M.name)} model… <progress value="${a}" max="${b || 1}"></progress> ${(a / 1e6).toFixed(1)} / ${(b / 1e6).toFixed(1)} MB`;
@@ -517,7 +519,10 @@ function getModel(i) {
       dl.innerHTML = `Loading the ${esc(M.name)} model…`;
       const buf = await gunzip(await new Blob(parts).arrayBuffer());
       worker.postMessage({ type: "model", file: M.file, buf }, [buf]);
-    } catch (err) { dl.innerHTML = `Could not download ${esc(BASE + M.file)}: ${esc(err.message)}`; }
+    } catch (err) {
+      dl.innerHTML = `Could not download ${esc(BASE + M.file)}: ${esc(err.message)}`;
+      reject(err);
+    }
   })();
   return p;
 }
@@ -563,9 +568,15 @@ function onWorker(ev) {
     ready = true; ["mic", "model", "lang", "clear", "file"].forEach(id => $(id).disabled = false);
     status(`Ready${m.threads > 1 ? ` (${m.threads} threads)` : ""}. The speech model downloads when you first use it (about 31 MB).`);
   } else if (m.type === "loaded") {
-    loaded[m.file] = true; $("dl").hidden = true; loading[m.file].done();
+    loaded[m.file] = true; $("dl").hidden = true; loading[m.file].resolve();
   } else if (m.type === "error") {
-    status("Error: " + esc(m.text));
+    if (m.request === "model") {
+      $("dl").hidden = true;
+      loading[m.file].reject(new Error(m.text));
+    } else {
+      if (m.request === "file") busy(false);
+      status("Error: " + esc(m.text));
+    }
   } else if (m.type === "events") {
     if (m.reset) { paras[paras.length - 1].length = 0; openW = []; tail = []; renderFrozen(); }  // in place: rec.para stays this array
     for (const e of m.ev) {
@@ -750,7 +761,11 @@ async function finalCheck(rec) {
 async function switchTo(rec, r, sure = true) {
   const mi = MODEL_OF[r.lang];
   if (recording?.rec === rec) status(`Listening… switching to ${esc(langName(r.lang))} (${Math.round(100 * r.p)}%)${loaded[MODELS[mi].file] ? "" : ", downloading its model"}`);
-  await getModel(mi);
+  try { await getModel(mi); }
+  catch (err) {
+    if (recording?.rec === rec) status("Error: " + esc(err.message));
+    return;
+  }
   if ((recording && recording.rec !== rec) || fileMode || rec.cleared || (rec.done && paras[paras.length - 1] !== rec.para)) return;  // something newer started meanwhile
   rec.lang = r.lang; rec.file = MODELS[mi].file;
   const live = recording?.rec === rec;
@@ -815,18 +830,20 @@ $("save").onclick = () => {
 };
 
 async function transcribeFile(f) {
-  if (!ready) return;
+  // A drop can stop an active recording, but must respect the disabled picker otherwise.
+  if (!ready || ($("file").disabled && !recording)) return;
   if (recording) stopMic();
-  fileMode = true; clearText(); $("save").hidden = true;
-  const pl = $("player"); pl.src = URL.createObjectURL(f); pl.style.display = "block"; pl.dataset.p = "0";
-  paraSrc[0] = pl.src;
-  const video = f.type.startsWith("video");
-  pl.style.height = video ? "" : "54px"; pl.style.background = video ? "#000" : "transparent";
   busy(true);
   try {
+    fileMode = true; clearText(); $("save").hidden = true;
+    const pl = $("player"); pl.src = URL.createObjectURL(f); pl.style.display = "block"; pl.dataset.p = "0";
+    paraSrc[0] = pl.src;
+    const video = f.type.startsWith("video");
+    pl.style.height = video ? "" : "54px"; pl.style.background = video ? "#000" : "transparent";
     const mi = +$("model").value;
     status(`Decoding ${esc(f.name)}…`);
-    const tmp = new AudioContext(), dec = await tmp.decodeAudioData(await f.arrayBuffer()); tmp.close();
+    const buf = await f.arrayBuffer(), tmp = new AudioContext();
+    const dec = await tmp.decodeAudioData(buf).finally(() => tmp.close());
     const off = new OfflineAudioContext(1, Math.ceil(dec.duration * 16000), 16000);
     const s = off.createBufferSource(); s.buffer = dec; s.connect(off.destination); s.start();
     const x = (await off.startRendering()).getChannelData(0).slice();
@@ -856,7 +873,7 @@ async function transcribeFile(f) {
     } else await getModel(mi);
     status("Transcribing…");
     worker.postMessage({ type: "file", file, x, lang: code(file, L) }, [x.buffer]);
-  } catch (err) { busy(false); status("Could not decode the file: " + esc(err.message)); }
+  } catch (err) { busy(false); status("Could not transcribe the file: " + esc(err.message)); }
 }
 $("file").onchange = () => $("file").files[0] && transcribeFile($("file").files[0]);
 document.addEventListener("dragover", ev => ev.preventDefault());
