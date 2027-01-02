@@ -7,7 +7,7 @@
 //! 3. Compiles the top phrases into a compact Aho-Corasick automaton over BPE token IDs with exact partial-match
 //!    refund on failure fallback (Icefall / Sherpa-ONNX ContextGraph semantics).
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -322,16 +322,16 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
         return Vec::new();
     }
     let bpe = BpeEncoder::new(pieces, allowed_ids);
-    let mut best: Vec<(String, String, f32)> = Vec::new(); // (lower_key, display_form, score)
+    let mut best: BTreeMap<String, (String, f32)> = BTreeMap::new(); // lower_key -> (display_form, score)
 
-    let mut add_cand = |key: String, display: String, score: f32| {
-        if let Some(entry) = best.iter_mut().find(|e| e.0 == key) {
-            if score > entry.2 {
-                entry.1 = display;
-                entry.2 = score;
+    let mut add_cand = |key: String, display: String, score: f32| match best.get_mut(&key) {
+        Some(entry) => {
+            if score > entry.1 {
+                *entry = (display, score);
             }
-        } else {
-            best.push((key, display, score));
+        }
+        None => {
+            best.insert(key, (display, score));
         }
     };
 
@@ -405,9 +405,10 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
         }
     }
 
-    best.sort_by(|a, b| b.2.total_cmp(&a.2));
-    best.truncate(max_phrases);
-    best.into_iter().map(|(_, display, _)| display).collect()
+    let mut ranked: Vec<(String, f32)> = best.into_values().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(max_phrases);
+    ranked.into_iter().map(|(display, _)| display).collect()
 }
 
 fn clean_token(raw: &str) -> &str {
@@ -593,5 +594,21 @@ mod tests {
         let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
         let bpe = BpeEncoder::new(&pieces, &allowed);
         assert_eq!(bpe.encode_word("Aviasales"), Some(vec![2, 3]));
+    }
+
+    #[test]
+    fn extract_phrases_dedups_keeping_highest_score() {
+        let pieces: Vec<String> = vec!["<blk>", "▁fo", "o", "b", "ar"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let out = extract_phrases(
+            &pieces,
+            &allowed,
+            &[("foobar", 1.0), ("FooBar", 2.0), ("foobar", 1.5)],
+            8,
+        );
+        assert_eq!(out, vec!["FooBar"]);
     }
 }
