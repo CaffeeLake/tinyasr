@@ -215,7 +215,7 @@ onmessage = async ev => {
       x.tinyasr_file_free(f);
       postMessage({ type: "filedone", rtf: (performance.now() - t) / 1000 / totalSec, lang });
     }
-  } catch (err) { postMessage({ type: "error", text: String(err && err.stack || err) }); }
+  } catch (err) { postMessage({ type: "error", file: m.type === "model" ? m.file : undefined, text: String(err && err.stack || err) }); }
 };
 </script>
 
@@ -519,7 +519,7 @@ function getModel(i) {
   const M = MODELS[i];
   if (loaded[M.file]) return Promise.resolve();
   if (loading[M.file]) return loading[M.file].p;
-  let done; const p = new Promise(r => done = r); loading[M.file] = { p, done };
+  let done, fail; const p = new Promise((resolve, reject) => { done = resolve; fail = reject; }); loading[M.file] = { p, done, fail };
   (async () => {
     const dl = $("dl"); dl.hidden = false;
     const show = (a, b) => dl.innerHTML = `Downloading the ${esc(M.name)} model… <progress value="${a}" max="${b || 1}"></progress> ${(a / 1e6).toFixed(1)} / ${(b / 1e6).toFixed(1)} MB`;
@@ -531,9 +531,16 @@ function getModel(i) {
       dl.innerHTML = `Loading the ${esc(M.name)} model…`;
       const buf = await gunzip(await new Blob(parts).arrayBuffer());
       worker.postMessage({ type: "model", file: M.file, buf }, [buf]);
-    } catch (err) { dl.innerHTML = `Could not download ${esc(BASE + M.file)}: ${esc(err.message)}`; }
+    } catch (err) { modelFailed(M.file, err); }
   })();
   return p;
+}
+
+function modelFailed(file, err) {
+  const pending = loading[file];
+  delete loading[file];
+  $("dl").innerHTML = `Could not load ${esc(file)}: ${esc(err.message)}`;
+  pending?.fail(err);
 }
 
 // words as HTML: a space before each unless it is joined to the one before (Khmer syllables); words of paragraph pi are
@@ -577,9 +584,11 @@ function onWorker(ev) {
     ready = true; ["mic", "model", "lang", "clear", "file"].forEach(id => $(id).disabled = false);
     status(`Ready${m.threads > 1 ? ` (${m.threads} threads)` : ""}. The speech model downloads when you first use it (about 31 MB).`);
   } else if (m.type === "loaded") {
-    loaded[m.file] = true; $("dl").hidden = true; loading[m.file].done();
+    loaded[m.file] = true; $("dl").hidden = true;
+    const pending = loading[m.file]; delete loading[m.file]; pending?.done();
   } else if (m.type === "error") {
-    status("Error: " + esc(m.text));
+    if (m.file) modelFailed(m.file, new Error(m.text));
+    else status("Error: " + esc(m.text));
   } else if (m.type === "events") {
     if (m.reset) { paras[paras.length - 1].length = 0; openW = []; tail = []; renderFrozen(); }  // in place: rec.para stays this array
     for (const e of m.ev) {
@@ -684,6 +693,8 @@ $("mic").onclick = async () => {
   try {
     if (!loaded[MODELS[mi].file]) status("Downloading the model…");
     await getModel(mi);
+  } catch (err) { busy(false); status("Could not load the model: " + esc(err.message)); return; }
+  try {
     recAudio = [];
     newPara();  // a new recording, a new paragraph
     const rec = { lang: startLang, file: MODELS[mi].file, step: 0, busy: false, done: false, para: paras[paras.length - 1] };
@@ -764,7 +775,10 @@ async function finalCheck(rec) {
 async function switchTo(rec, r, sure = true) {
   const mi = MODEL_OF[r.lang];
   if (recording?.rec === rec) status(`Listening… switching to ${esc(langName(r.lang))} (${Math.round(100 * r.p)}%)${loaded[MODELS[mi].file] ? "" : ", downloading its model"}`);
-  await getModel(mi);
+  try { await getModel(mi); } catch (err) {
+    if (recording?.rec === rec) status(`Listening… could not switch model; keeping ${esc(langName(rec.lang))}.`);
+    return;
+  }
   if ((recording && recording.rec !== rec) || fileMode || rec.cleared || (rec.done && paras[paras.length - 1] !== rec.para)) return;  // something newer started meanwhile
   rec.lang = r.lang; rec.file = MODELS[mi].file;
   const live = recording?.rec === rec;
@@ -870,7 +884,7 @@ async function transcribeFile(f) {
     } else await getModel(mi);
     status("Transcribing…");
     worker.postMessage({ type: "file", file, x, lang: code(file, L) }, [x.buffer]);
-  } catch (err) { busy(false); status("Could not decode the file: " + esc(err.message)); }
+  } catch (err) { busy(false); $("file").value = ""; status("Could not transcribe the file: " + esc(err.message)); }
 }
 $("file").onchange = () => $("file").files[0] && transcribeFile($("file").files[0]);
 document.addEventListener("dragover", ev => ev.preventDefault());
