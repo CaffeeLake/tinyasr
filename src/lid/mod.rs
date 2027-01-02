@@ -930,11 +930,15 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     }
     let g = gcd(from as u64, to as u64);
     let (up, down) = ((to as u64 / g) as usize, (from as u64 / g) as usize);
+    let out_len = (input.len() as u64 * up as u64 / down as u64) as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
     let cutoff = (to as f64 / from as f64).min(1.0); // relative to the input Nyquist
     let half = (16.0 / cutoff).ceil() as usize; // taps per side, in input samples
     let taps = 2 * half;
     // table[phase][j]: weight of input sample (c - half + 1 + j) for output position c + phase/up
-    let phases = up.min(4096);
+    let phases = resample_phases(up, taps);
     let mut table = vec![0f32; phases * taps];
     for (ph, row) in table.chunks_exact_mut(taps).enumerate() {
         let frac = ph as f64 / phases as f64;
@@ -952,7 +956,6 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             *r = (w / norm) as f32;
         }
     }
-    let out_len = (input.len() as u64 * up as u64 / down as u64) as usize;
     let mut out = Vec::with_capacity(out_len);
     for o in 0..out_len {
         let pos = o as u64 * down as u64; // in units of 1/up input samples
@@ -977,6 +980,13 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         out.push(acc);
     }
     out
+}
+
+/// Cap the sinc lookup table to 65,536 floats (256 KiB): every standard rate -> 16 kHz stays unchanged
+/// (largest is 11,025 -> 16,000 at 80 KiB), while coprime high-rate ratios stay bounded.
+fn resample_phases(up: usize, taps: usize) -> usize {
+    const MAX_TABLE: usize = 65_536;
+    up.min(4096).min((MAX_TABLE / taps.max(1)).max(1))
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -1165,6 +1175,22 @@ mod restrict_tests {
         let s = resolve_sisters(&l, &names);
         let r = restrict_probs(&l, &s, &[0.3, 0.6, 0.1], &["ID", "uz-Cyrl"]);
         assert!((r[0] - 0.9).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
+
+    #[test]
+    fn resample_bounds_table_and_skips_zero_output() {
+        // Standard rates -> 16 kHz keep all phases.
+        assert_eq!(resample_phases(160, 90), 160);
+        assert_eq!(resample_phases(640, 32), 640);
+        // Coprime extreme ratios are capped to keep the table <= 256 KiB.
+        assert_eq!(resample_phases(16_000, 1536), 42);
+        assert_eq!(resample_phases(1_000, 24_576), 2);
+        // Zero-output inputs return immediately without allocating a table.
+        assert!(resample(&[0.5; 10], 767_999, 16_000).is_empty());
+        // Single-sample output still preserves DC accurately.
+        let y = resample(&[0.5; 64], 767_999, 16_000);
+        assert_eq!(y.len(), 1);
+        assert!((y[0] - 0.5).abs() < 1e-5, "{y:?}");
     }
 }
 
