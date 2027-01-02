@@ -277,6 +277,9 @@ impl Models {
     /// P(the speaker has finished) at the end of `turn` (the audio since the last sentence end, with the pause); None
     /// without the head or for a turn too short to decode.
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
+        if !self.asr.has_head() {
+            return None;
+        }
         self.asr.full_head(turn, lang).1
     }
 }
@@ -362,5 +365,18 @@ mod tests {
         assert_send::<super::Transcription<'_>>();
         assert_send::<super::Vad>();
         assert_send::<super::lid::Model>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn eou_skips_encoder_pass_without_head() {
+        let dir = std::env::var_os("TINYASR_TEST_MODELS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models")));
+        let Ok(mut m) = super::Models::load_file(dir.join("en.tzf"), dir.join("silero_vad.onnx")) else { return };
+        m.asr.clear_head();
+        assert!(!m.asr.has_head());
+        // If `eou` runs `full_head` -> `encode_audio` -> `encode_full`, indexing `lang_vec[usize::MAX]` panics.
+        assert_eq!(m.eou(&vec![0.0; 16_000], usize::MAX), None);
     }
 }

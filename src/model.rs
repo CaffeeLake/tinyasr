@@ -2754,6 +2754,11 @@ impl Model {
         self.head.is_some()
     }
 
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn clear_head(&mut self) {
+        self.head = None;
+    }
+
     pub fn has_pnc(&self) -> bool {
         self.pnc.is_some()
     }

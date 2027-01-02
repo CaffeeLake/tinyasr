@@ -418,7 +418,7 @@ impl Transcription<'_> {
                             }
                         }
                     }
-                } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
+                } else if last && self.m.asr.has_head() && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
                     // the audio ends inside the sentence, with no mark or a plain full stop: the end-of-turn head (as
                     // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
                     // finished, "..." if not
@@ -463,7 +463,7 @@ impl Transcription<'_> {
                         } else if let Some(w) = ws.last_mut() {
                             w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
                         }
-                    } else if pnc.is_some() && (quiet >= PAD as usize || !self.m.asr.has_head()) {
+                    } else if pnc.is_some() && quiet >= PAD as usize {
                         pnc_eou = Some(true);
                     }
                 } else if last && pnc.is_some() && (quiet >= PAD as usize || !self.m.asr.has_head()) {
