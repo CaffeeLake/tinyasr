@@ -366,14 +366,16 @@ async function gunzip(buf) {
   return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }
 const NAMES = { en: "English", ru: "Русский", uk: "Українська", es: "Español", it: "Italiano", pt: "Português", uz: "Oʻzbekcha", fa: "فارسی", km: "ខ្មែរ", ar: "العربية", id: "Bahasa Indonesia", ms: "Bahasa Melayu", fr: "Français", de: "Deutsch", zh: "中文", tr: "Türkçe", az: "Azərbaycan dili", hi: "हिन्दी", mr: "मराठी", ur: "اردو", pl: "Polski", cs: "Čeština", sk: "Slovenčina", bg: "Български", sr: "Српски", sr_latn: "Srpski (Latinica)", hr: "Hrvatski", bs: "Bosanski", sl: "Slovenščina", mk: "Македонски", gu: "ગુજરાતી", bn: "বাংলা", pa: "ਪੰਜਾਬੀ", si: "සිංහල", or: "ଓଡ଼ିଆ", as: "অসমীয়া", ta: "தமிழ்", te: "తెలుగు", kn: "ಕನ್ನಡ", ml: "മലയാളം", hu: "Magyar", fi: "Suomi", et: "Eesti", ro: "Română", sq: "Shqip", el: "Ελληνικά", ka: "ქართული", hy: "Հայերեն", yue: "廣東話", lt: "Lietuvių", lv: "Latviešu", ku: "Kurdî", kmr: "Kurmancî", ckb: "کوردیی ناوەندی", tt: "Татарча", ba: "Башҡортса", mn: "Монгол", tg: "Тоҷикӣ", tk: "Türkmençe", am: "አማርኛ", be: "Беларуская" };
-// Auto-detect: the model each language is recognized with (en, ru: the en-ru-uk model). tinylid v14 (60 classes, 2026-11-23)
+// Auto-detect: the model each language is recognized with. tinylid (models/tinylid.bin.gz)
 // knows Indonesian and Malay (-> id-ms.tzf: one model for both, so tinylid's id/ms mix-ups stay inside it and the code picks
 // the spelling), French and German (-> fr-de.tzf), Mandarin (zh -> zh.tzf, Simplified unless the Traditional variant was
-// picked; Cantonese, yue, has no model yet), Turkish and Azerbaijani (-> tr-az.tzf), Hindi, Marathi, and Urdu (-> hi-mr-ur.tzf); Arabic is not here yet, so its model is chosen from the model list
+// picked) and Cantonese (yue -> yue.tzf), Turkish and Azerbaijani (-> tr-az.tzf), Hindi, Marathi, and Urdu (-> hi-mr-ur.tzf),
+// and Arabic (-> ar.tzf)
 
 const MODEL_OF = { en: MODELS.findIndex(m => m.file === "en.tzf"), ru: MODELS.findIndex(m => m.file === "en-ru-uk.tzf"), uk: MODELS.findIndex(m => m.file === "en-ru-uk.tzf"),
   es: MODELS.findIndex(m => m.file === "en-es-it-pt.tzf"), it: MODELS.findIndex(m => m.file === "en-es-it-pt.tzf"), pt: MODELS.findIndex(m => m.file === "en-es-it-pt.tzf"),
-  uz: MODELS.findIndex(m => m.file === "uz.tzf"), fa: MODELS.findIndex(m => m.file === "fa.tzf"), km: MODELS.findIndex(m => m.file === "en-km.tzf"), ar: MODELS.findIndex(m => m.file === "ar.tzf"),
+  uz: MODELS.findIndex(m => m.file === "uz.tzf"), fa: MODELS.findIndex(m => m.file === "fa.tzf"), km: MODELS.findIndex(m => m.file === "en-km.tzf"),
+  ar: MODELS.findIndex(m => m.file === "ar.tzf"),
   id: MODELS.findIndex(m => m.file === "id-ms.tzf"), ms: MODELS.findIndex(m => m.file === "id-ms.tzf"),
   fr: MODELS.findIndex(m => m.file === "fr-de.tzf"), de: MODELS.findIndex(m => m.file === "fr-de.tzf"),
   zh: MODELS.findIndex(m => m.file === "zh.tzf"),
@@ -390,7 +392,9 @@ const MODEL_OF = { en: MODELS.findIndex(m => m.file === "en.tzf"), ru: MODELS.fi
   ja: MODELS.findIndex(m => m.file === "ja.tzf"),
   he: MODELS.findIndex(m => m.file === "he.tzf"),
   kk: MODELS.findIndex(m => m.file === "kk-ky.tzf"), ky: MODELS.findIndex(m => m.file === "kk-ky.tzf"),
-  gu: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), bn: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
+  th: MODELS.findIndex(m => m.file === "th-lo.tzf"), lo: MODELS.findIndex(m => m.file === "th-lo.tzf"),
+  my: MODELS.findIndex(m => m.file === "my.tzf"),
+  gu: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   pa: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), si: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   or: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), as: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   ta: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"), te: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"),
@@ -400,12 +404,17 @@ const MODEL_OF = { en: MODELS.findIndex(m => m.file === "en.tzf"), ru: MODELS.fi
   ro: MODELS.findIndex(m => m.file === "ro-sq.tzf"), sq: MODELS.findIndex(m => m.file === "ro-sq.tzf"),
   el: MODELS.findIndex(m => m.file === "el.tzf"),
   ka: MODELS.findIndex(m => m.file === "ka-hy.tzf"), hy: MODELS.findIndex(m => m.file === "ka-hy.tzf"),
+  yue: MODELS.findIndex(m => m.file === "yue.tzf"),
   lt: MODELS.findIndex(m => m.file === "lt-lv.tzf"), lv: MODELS.findIndex(m => m.file === "lt-lv.tzf"),
   kmr: MODELS.findIndex(m => m.file === "ku.tzf"), ckb: MODELS.findIndex(m => m.file === "ku.tzf"), ku: MODELS.findIndex(m => m.file === "ku.tzf"),
+  "ku-Kurmanji": MODELS.findIndex(m => m.file === "ku.tzf"), "ku-Sorani": MODELS.findIndex(m => m.file === "ku.tzf"),
   tt: MODELS.findIndex(m => m.file === "tt-ba.tzf"), ba: MODELS.findIndex(m => m.file === "tt-ba.tzf"),
   mn: MODELS.findIndex(m => m.file === "mn.tzf"),
   tg: MODELS.findIndex(m => m.file === "tg.tzf"),
-  tk: MODELS.findIndex(m => m.file === "tk.tzf") };
+  tk: MODELS.findIndex(m => m.file === "tk.tzf"),
+  am: MODELS.findIndex(m => m.file === "am.tzf"),
+  be: MODELS.findIndex(m => m.file === "be.tzf"),
+  bn: MODELS.findIndex(m => m.file === "bn.tzf") };
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];
