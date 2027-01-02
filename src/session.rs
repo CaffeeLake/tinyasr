@@ -1014,6 +1014,11 @@ fn unit_pause_cut(ws: &[W], mode: crate::model::Units, open0: i64, heard: f64) -
 /// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (not "..."). Not Khmer: its chat
 /// style has no mark at the end of a message (and no "...").
 pub(crate) fn open_end(w: &str, lang: &crate::model::LangInfo) -> bool {
+    // a word as shown has the language's own closing quote (`show_quotes`): a sentence ended inside it is over, as
+    // with the model's »
+    if lang.quotes.and_then(|(_, close)| w.strip_suffix(close)).is_some_and(|w| is_end(w, lang)) {
+        return false;
+    }
     lang.code != "km" && (!is_end(w, lang) || (w.ends_with(end_mark(lang)) && !w.ends_with("...")))
 }
 
@@ -1181,6 +1186,15 @@ mod tests {
         }
         for w in ["ទៅ", "ទៅ។"] {
             assert!(!open_end(w, &km), "{w}");
+        }
+        // the same with the language's own quotes, as the words on screen have them
+        for (code, quotes) in [("cs", ('„', '“')), ("pl", ('„', '”'))] {
+            let l = LangInfo { quotes: Some(quotes), ..LangInfo::new(code) };
+            for w in ["konec.»", "konec?»", "«Ano!»"] {
+                let shown = show_quotes(w.into(), &l);
+                assert!(!open_end(w, &l) && !open_end(&shown, &l), "{shown}");
+            }
+            assert!(open_end("konec.", &l) && open_end(&show_quotes("konec»".into(), &l), &l));
         }
     }
 
