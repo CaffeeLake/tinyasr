@@ -682,9 +682,10 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
     out
 }
 
+/// Not Georgian: all its letters are lower case to Unicode, also the first one of a sentence.
 #[inline]
 fn starts_lowercase(s: &str) -> bool {
-    s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase())
+    s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase() && !crate::text::georgian(c))
 }
 
 /// Whether `word` followed by optional `next` ends a sentence for paragraphing.
@@ -1095,6 +1096,14 @@ mod tests {
             assert!((sum - 1.0).abs() < 1e-4, "softmax sum={sum}");
             std::eprintln!("RUST [{i}] p0={:.4} p1={:.4} p2={:.4}", pr[0], pr[1], pr[2]);
         }
+    }
+
+    /// Georgian has no capitals: its sentences are still split, and a break can go between them.
+    #[test]
+    fn splits_georgian_sentences() {
+        let ws = |s: &str| -> Vec<Word> { s.split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect() };
+        assert_eq!(ParaState::split_texts(&ws("დღეს კარგი ამინდია. ხვალ წვიმა იქნება.")), ["დღეს კარგი ამინდია.", "ხვალ წვიმა იქნება."]);
+        assert_eq!(ParaState::split_texts(&ws("т.е. обычную модель. Затем дальше.")), ["т.е. обычную модель.", "Затем дальше."]);
     }
 
     #[test]

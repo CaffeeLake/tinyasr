@@ -339,12 +339,25 @@ pub fn upper(c: char, dotted_i: bool, out: &mut String) {
     }
 }
 
-/// The first letter in upper case (not after a digit: "20th").
+/// A Georgian letter. Unicode calls it lower case, but Georgian has no capitals: its "upper case" (Mtavruli) is only for
+/// text set all in capitals, never for the first letter of a sentence.
+pub fn georgian(c: char) -> bool {
+    matches!(c, '\u{10D0}'..='\u{10FF}')
+}
+
+/// The first letter in upper case (not after a digit: "20th"; not in Georgian, which has no capitals). Of a letter that
+/// becomes several only the first is a capital: Armenian և -> Եւ.
 pub fn cap(w: &str, lang: &LangInfo) -> String {
     match w.char_indices().find(|(_, c)| c.is_alphanumeric()) {
-        Some((i, c)) if c.is_alphabetic() => {
+        Some((i, c)) if c.is_alphabetic() && !georgian(c) => {
             let mut s = String::from(&w[..i]);
-            upper(c, lang.dotted_i(), &mut s);
+            if c == 'i' && lang.dotted_i() {
+                s.push('İ');
+            } else {
+                let mut up = c.to_uppercase();
+                s.extend(up.next());
+                s.extend(up.flat_map(char::to_lowercase));
+            }
             s.push_str(&w[i + c.len_utf8()..]);
             s
         }
@@ -497,6 +510,10 @@ mod tests {
         let ru = LangInfo::new("ru");
         assert_eq!(cap("20th", &ru), "20th");
         assert_eq!(cap("«привет»", &ru), "«Привет»");
+        let ka = LangInfo::new("ka");
+        assert_eq!(cap("გამარჯობა", &ka), "გამარჯობა"); // not "Გამარჯობა" (Mtavruli)
+        let hy = LangInfo::new("hy");
+        assert_eq!((cap("և", &hy).as_str(), cap("բարև", &hy).as_str()), ("Եւ", "Բարև")); // not "ԵՒ"
         for (code, w) in [("tr", "İyi"), ("az", "İyi"), ("en", "Iyi")] {
             assert_eq!(cap("iyi", &LangInfo::new(code)), w, "{code}");
         }
