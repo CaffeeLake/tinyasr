@@ -313,30 +313,7 @@ impl<'m> Session<'m> {
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let mut tw: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0).collect();
-        // the full pass times a word earlier than the stream: the stream's copy of the re-decode's last words (or
-        // a partial word piece like "дума" after "думаешь?") can pass the time filter and show twice. Stream words
-        // that repeat or prefix-match the last open (or just-frozen) words within 0.8 s go
-        let (lw_te, last): (Option<f64>, Vec<String>) = if let Some(lw) = self.open.last() {
-            (Some(lw.te), self.open[self.open.len().saturating_sub(3)..].iter().map(|w| norm(&w.w)).collect())
-        } else if let Some((te, _)) = self.last_frozen.last() {
-            (Some(*te), self.last_frozen.iter().map(|(_, w)| w.clone()).collect())
-        } else {
-            (None, Vec::new())
-        };
-        if let Some(lw_te) = lw_te {
-            let (mut k, mut j) = (0, 0);
-            while k < tw.len() && tw[k].t < lw_te + 0.8 {
-                let nt = norm(&tw[k].w);
-                let Some(i) = last[j.min(last.len())..].iter().position(|w| {
-                    *w == nt || (!w.is_empty() && nt.chars().count() >= 2 && (w.starts_with(&nt) || nt.starts_with(w.as_str())))
-                }) else {
-                    break;
-                };
-                j += i + 1;
-                k += 1;
-            }
-            tw.drain(..k);
-        }
+        dedup_stream_tail(&mut tw, &self.open, &self.last_frozen);
         let pnc_live = if self.opt.low_cpu { None } else { self.pnc() };
         let mut open = if pnc_live.is_some() {
             self.out(&self.open, self.open.iter().map(|w| w.w.clone()), self.last_end)
@@ -620,7 +597,8 @@ impl<'m> Session<'m> {
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let lim = p0 as f64 / SR as f64 + 0.5;
-        let extra: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim).collect();
+        let mut extra: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim).collect();
+        dedup_stream_tail(&mut extra, &self.open, &self.last_frozen);
         self.open.extend(extra);
         self.spoke = false;
         self.unfinished = false;
@@ -908,6 +886,34 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
     if finished { crate::compat::cat_char(base, end_mark(lang)) } else { crate::compat::cat2(base, "...") }
 }
 
+/// The full pass times a word earlier than the stream: the stream's copy of the re-decode's last words (or
+/// a partial word piece like "дума" after "думаешь?") can pass the time filter and appear twice in partials
+/// or end-of-sentence commits. Drop leading stream words that repeat or prefix-match the last open (or
+/// just-frozen) words within 0.8 s.
+fn dedup_stream_tail(tw: &mut Vec<W>, open: &[W], last_frozen: &[(f64, String)]) {
+    let (lw_te, last): (Option<f64>, Vec<String>) = if let Some(lw) = open.last() {
+        (Some(lw.te), open[open.len().saturating_sub(3)..].iter().map(|w| norm(&w.w)).collect())
+    } else if let Some((te, _)) = last_frozen.last() {
+        (Some(*te), last_frozen.iter().map(|(_, w)| w.clone()).collect())
+    } else {
+        (None, Vec::new())
+    };
+    if let Some(lw_te) = lw_te {
+        let (mut k, mut j) = (0, 0);
+        while k < tw.len() && tw[k].t < lw_te + 0.8 {
+            let nt = norm(&tw[k].w);
+            let Some(i) = last[j.min(last.len())..].iter().position(|w| {
+                *w == nt || (!w.is_empty() && nt.chars().count() >= 2 && (w.starts_with(&nt) || nt.starts_with(w.as_str())))
+            }) else {
+                break;
+            };
+            j += i + 1;
+            k += 1;
+        }
+        tw.drain(..k);
+    }
+}
+
 fn keep_open_word(w: &W, cut: f64, last_frozen: &[(f64, String)], prev_first: Option<&W>) -> bool {
     if w.t >= cut {
         return true;
@@ -1048,5 +1054,33 @@ mod tests {
         assert!(!keep_open_word(&sample_word("Right,", 15.84), 15.94, &frozen, Some(&prev)));
         assert!(!keep_open_word(&sample_word("Correct.", 15.84), 15.94, &frozen, Some(&prev)));
         assert!(keep_open_word(&sample_word("We", 16.32), 15.94, &frozen, Some(&prev)));
+    }
+
+    #[test]
+    fn dedup_late_stream_words() {
+        let open = vec![sample_word("думаешь?", 1.2)];
+        let mut tw = vec![sample_word("дума", 1.3), sample_word("дальше", 1.5)];
+        dedup_stream_tail(&mut tw, &open, &[]);
+        assert_eq!(tw.len(), 1);
+        assert_eq!(tw[0].w, "дальше");
+
+        // Reproduces real-audio AMI clip ami_00193 ("Obviously" -> "Obviously, obviously.")
+        let open_en = vec![sample_word("Obviously", 1.0)];
+        let mut tw_en = vec![sample_word("obviously", 1.15)];
+        dedup_stream_tail(&mut tw_en, &open_en, &[]);
+        assert!(tw_en.is_empty());
+
+        // Empty open after a sentence cut falls back to last_frozen
+        let frozen = vec![(1.2, norm("hello."))];
+        let mut tw_f = vec![sample_word("hello", 1.3), sample_word("next", 1.4)];
+        dedup_stream_tail(&mut tw_f, &[], &frozen);
+        assert_eq!(tw_f.len(), 1);
+        assert_eq!(tw_f[0].w, "next");
+
+        // Same word beyond 0.8 s window is kept
+        let mut tw_far = vec![sample_word("hello", 2.5)];
+        dedup_stream_tail(&mut tw_far, &[], &frozen);
+        assert_eq!(tw_far.len(), 1);
+        assert_eq!(tw_far[0].w, "hello");
     }
 }
