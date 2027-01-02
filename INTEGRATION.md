@@ -45,30 +45,40 @@ You need:
 
 ### The version rule
 
-> For **each code**, use the entry with the highest `version` that is **≤ `tinyasr_version()`**. Ignore newer entries completely: don't show, download or load them.
+> For **each base language** (the part before the first `-` or `_`, ignoring case), use the entry with the highest `version` that is **≤ `tinyasr_version()`**. If two entries at the same version cover the same base language, pick the one listing **more variants** of that base language and ignore the bare base code in other models (e.g. `uz-Latn, uz-Latin-Russian, uz-Cyrl` over bare `uz`, or `en-US, en-CA, en-GB, en-AU` over bare `en`). Ignore newer entries completely: don't show, download or load them.
 
-Resolve per code, not per file, because a new version may regroup languages:
+Resolve per base language, not per file, because a new version may split a language out of a pack or expand a bare code into regional/script variants:
 
 ```python
+HELPERS = {"tinylid", "tinypar", "silero-vad"}
+
+def base_key(code):
+    c = code.replace("_", "-").lower()
+    return c if c in HELPERS else c.split("-", 1)[0]
+
 def resolve(entries, lib_version):        # lib_version = tinyasr_version()
-    best = {}                             # code -> entry, in file order
+    win = {}                              # base -> (version, variant_count, codes, entry)
     for e in entries:
         if e["version"] > lib_version:
             continue
+        by_base = {}
         for code in e["languages"]:
-            if code not in best or e["version"] > best[code]["version"]:
-                best[code] = e            # same version: the first entry wins
-    return best
+            by_base.setdefault(base_key(code), []).append(code)
+        for b, codes in by_base.items():
+            rank = (e["version"], len(codes))
+            if b not in win or rank > (win[b][0], win[b][1]):
+                win[b] = (e["version"], len(codes), codes, e)   # tie: first entry wins
+    return {code: e for _, _, codes, e in win.values() for code in codes}
 ```
 
-Example: `en, ru, uk` is at 10, and a new `uk` model is added at 11.
+Example: `en, ru, uk` is at 10, and a dedicated `en-US, en-CA, en-GB, en-AU` model is added at 11.
 
-| App's library | `en`, `ru` | `uk` |
+| App's library | `ru`, `uk` | English |
 |---|---|---|
-| 10 | v10 file | v10 file |
-| 11 | v10 file | v11 file |
+| 10 | v10 `en-ru-uk` | `en` → v10 `en-ru-uk` |
+| 11 | v10 `en-ru-uk` | `en-US, en-CA, en-GB, en-AU` → v11 `en` (bare `en` in v10 ignored) |
 
-The helper models follow the same rule. Compare codes ignoring case, with `_` equal to `-` (the library reports `sr_latn` for `sr-Latn`).
+The helper models follow the same rule (matched by exact name). Compare codes ignoring case, with `_` equal to `-` (the library reports `sr_latn` for `sr-Latn`).
 
 ### Downloading and updating
 

@@ -70,6 +70,7 @@ pub struct Tensors<'a> {
     t: BTreeMap<String, (Vec<usize>, TensorMeta)>,
     src: Source<'a>,
     pub pieces: Vec<String>,
+    pnc_slice: Option<(u64, usize)>, // TZF8: optional embedded TPNC1+TVOC blob (offset, length)
 }
 
 /// A tensor as stored: f32 values, or integer codes with one scale per `group` weights of a row (TZF2).
@@ -183,6 +184,13 @@ impl<'a> Cursor<'a> {
             Cursor::File(_, p, _) => *p,
         }
     }
+    fn remaining(&self) -> u64 {
+        match self {
+            Cursor::Bytes(b, p) => (b.len() - *p) as u64,
+            #[cfg(feature = "std")]
+            Cursor::File(_, p, len) => len - *p,
+        }
+    }
     fn read_exact(&mut self, dst: &mut [u8]) -> R<()> {
         match self {
             Cursor::Bytes(b, p) => {
@@ -288,17 +296,20 @@ impl<'a> Tensors<'a> {
     fn parse_cursor(mut r: Cursor<'a>) -> R<Tensors<'a>> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
-        let (v2, v3) = match &magic {
-            b"TZF1" => (false, false),
-            b"TZF2" => (true, false),
+        let (v2, v3, v8) = match &magic {
+            b"TZF1" => (false, false, false),
+            b"TZF2" => (true, false, false),
             // TZF4 (tinyasr 4): TZF3 + lang_dec (a version 3 library refuses it); TZF5 (tinyasr 5): may set
             // "first_block_all" = 0, which a version 4 library would ignore and decode wrongly, so it refuses TZF5;
             // TZF6 (tinyasr 6): the writing rules "lang.K.units" / "lang.K.ends" / "lang.K.trim" (Chinese: one unit per
             // character, 。？！ end a sentence), which a version 5 library would ignore (a sentence as one word);
             // TZF7 (tinyasr 7): optional VAD speech thresholds "vad_on" / "vad_off" (e.g. Arabic: ultra-soft 0.10 / 0.06),
-            // which a version 6 library would ignore
-            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true),
-            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7)"),
+            // which a version 6 library would ignore;
+            // TZF8 (tinyasr 11): TZF7 + optional embedded PnC (.tpnc) model right after `pieces`: `<u32 pnc_len>`
+            // followed by exact `pnc_len` bytes of a self-contained TPNC1+TVOC blob (or 0 / EOF if absent).
+            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true, false),
+            b"TZF8" => (true, true, true),
+            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7/TZF8)"),
         };
         let mut cfg = BTreeMap::new();
         for _ in 0..r.u32()? {
@@ -348,7 +359,18 @@ impl<'a> Tensors<'a> {
             t.insert(k, (dims, TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st }));
         }
         let pieces = (0..r.u32()?).map(|_| r.str()).collect::<R<Vec<_>>>()?;
-        Ok(Tensors { cfg, text, t, src: r.into_source(), pieces })
+        let mut pnc_slice = None;
+        if v8 {
+            let pnc_len = r.u32()?;
+            if pnc_len > 0 {
+                let off = r.skip(pnc_len)?;
+                pnc_slice = Some((off, pnc_len));
+            }
+            if r.remaining() != 0 {
+                return Err("model file: trailing bytes after TZF8 PnC section");
+            }
+        }
+        Ok(Tensors { cfg, text, t, src: r.into_source(), pieces, pnc_slice })
     }
 
     /// A setting, which must lie in lo..=hi.
@@ -479,7 +501,7 @@ fn swoosh_r(x: &mut [f32]) {
 
 /// softplus(v - shift) - 0.08 v - c, in place.
 fn swoosh(x: &mut [f32], shift: f32, c: f32) {
-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
     let x = {
         let n = x.len() / 4 * 4;
         crate::kernels::swoosh4(&mut x[..n], shift, c);
@@ -1342,6 +1364,7 @@ struct DecConv2 {
 
 pub struct Model {
     head: Option<Head>,
+    pub(crate) pnc: Option<crate::tpnc::Tpnc>,
     embed: Option<Embed>,
     stacks: Vec<Stack>,
     out_down: Vec<f32>,
@@ -1782,9 +1805,17 @@ impl Model {
             None
         };
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
+        let pnc = match w.pnc_slice {
+            Some((off, len)) => {
+                let raw = w.src.read_slice(off, len)?;
+                Some(crate::tpnc::Tpnc::from_bytes(&raw)?)
+            }
+            None => None,
+        };
         let (vad_on, vad_off) = vad_thresholds(&w.text)?;
         Ok(Model {
             head,
+            pnc,
             embed,
             stacks,
             out_down,
@@ -2522,6 +2553,10 @@ impl Model {
         self.head.is_some()
     }
 
+    pub fn has_pnc(&self) -> bool {
+        self.pnc.is_some()
+    }
+
     pub fn stream(&self, lang: usize) -> Stream<'_> {
         Stream::new(self, lang)
     }
@@ -2845,5 +2880,53 @@ mod tests {
         i8_emb.row_into(NO_TOKEN, &mut out);
         assert_eq!(out, vec![0.0, 0.0]);
         assert_eq!(i8_emb.row(0), vec![1.0, -2.0]);
+    }
+
+    #[test]
+    fn tzf8_rejects_corrupt_and_trailing_bytes() {
+        let mk_tzf8_base = || {
+            let mut b = b"TZF8".to_vec();
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 cfg
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 text
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 tensors
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 pieces
+            b
+        };
+        // Truncated right after pieces (missing 4-byte pnc_len) -> Err (never silently drop PnC)
+        let b0 = mk_tzf8_base();
+        assert!(Tensors::parse(&b0).is_err());
+
+        // Zero-length PnC section -> Tensors::parse succeeds with pnc_slice = None
+        let mut b_zero = mk_tzf8_base();
+        b_zero.extend_from_slice(&0u32.to_le_bytes());
+        let tz = Tensors::parse(&b_zero).expect("TZF8 with pnc_len=0 parses");
+        assert!(tz.pnc_slice.is_none());
+
+        // Truncated length header (2 bytes instead of 4) -> Err
+        let mut b_short_len = mk_tzf8_base();
+        b_short_len.extend_from_slice(&[1, 2]);
+        assert!(Tensors::parse(&b_short_len).is_err());
+
+        // Truncated PnC payload -> Err
+        let mut b_trunc = mk_tzf8_base();
+        b_trunc.extend_from_slice(&100u32.to_le_bytes());
+        b_trunc.extend_from_slice(&[0u8; 20]);
+        assert!(Tensors::parse(&b_trunc).is_err());
+
+        // Extra garbage byte after PnC payload -> Err
+        let mut b_extra = mk_tzf8_base();
+        b_extra.extend_from_slice(&4u32.to_le_bytes());
+        b_extra.extend_from_slice(b"TPNC");
+        b_extra.push(0xFF);
+        assert!(Tensors::parse(&b_extra).is_err());
+
+        // Exact PnC slice -> Tensors::parse records exact (off, len), Model::from_bytes rejects invalid TPNC
+        let mut b_exact = mk_tzf8_base();
+        let expect_off = (b_exact.len() + 4) as u64;
+        b_exact.extend_from_slice(&8u32.to_le_bytes());
+        b_exact.extend_from_slice(b"TPNC1\0\0\0");
+        let te = Tensors::parse(&b_exact).expect("TZF8 with exact pnc_slice parses");
+        assert_eq!(te.pnc_slice, Some((expect_off, 8)));
+        assert!(Model::from_bytes(&b_exact).is_err());
     }
 }

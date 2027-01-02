@@ -3,6 +3,7 @@
   { "languages": ["tinypar"], "model": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinypar.tpar.gz", "version": 10 },
   { "languages": ["silero-vad"], "model": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz", "version": 10 },
 
+  { "languages": ["en-US", "en-CA", "en-GB", "en-AU"], "model": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en.tzf.gz", "version": 11 },
   { "languages": ["en", "ru", "uk"], "model": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz", "version": 10 },
   { "languages": ["es", "it", "pt"], "model": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz", "version": 10 },
   { "languages": ["fr", "de"], "model": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/fr-de.tzf.gz", "version": 10 },
