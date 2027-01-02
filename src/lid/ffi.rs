@@ -255,16 +255,29 @@ pub unsafe extern "C" fn tinylid_detect(
     1
 }
 
-/// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models.
+/// Fixed C log-mel buffer dimensions: 80 mels x 3000 frames (tinylid.h).
+const LOG_MEL_MELS: usize = 80;
+const LOG_MEL_FLOATS: usize = LOG_MEL_MELS * 3000;
+
+/// Whisper log-mel (80 x 3000, channel-major) of the first 30 s, for running Ear-style models.
+/// Returns -1 when the model's mel count is not 80: the C buffer is fixed at 80 * 3000 floats
+/// (tinylid.h), while the loader accepts models with 1..=1024 mels.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, out: *mut f32) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if audio.is_null() || out.is_null() || !(sample_rate == crate::lid::SAMPLE_RATE || crate::lid::RATES.contains(&sample_rate)) {
+    if audio.is_null()
+        || out.is_null()
+        || h.model.n_mels() != LOG_MEL_MELS
+        || !(sample_rate == crate::lid::SAMPLE_RATE || crate::lid::RATES.contains(&sample_rate))
+    {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
     let audio = crate::lid::resample(crate::lid::first_30s(audio, sample_rate), sample_rate, crate::lid::SAMPLE_RATE);
     let mel = h.model.log_mel_30s(&audio);
+    if mel.len() != LOG_MEL_FLOATS {
+        return -1;
+    }
     unsafe { core::slice::from_raw_parts_mut(out, mel.len()) }.copy_from_slice(&mel);
     0
 }
@@ -291,4 +304,62 @@ pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
 #[cfg(target_arch = "wasm32")]
 fn layout(len: usize) -> Option<core::alloc::Layout> {
     core::alloc::Layout::from_size_align(len.max(1), 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn minimal_tlid(n_mels: usize) -> Vec<u8> {
+        let (d, heads, n_langs, n_bins) = (4usize, 1usize, 1usize, 201usize);
+        let push_f32_mat = |buf: &mut Vec<u8>, rows: usize, cols: usize| {
+            buf.push(0);
+            buf.extend_from_slice(&(rows as u32).to_le_bytes());
+            buf.extend_from_slice(&(cols as u32).to_le_bytes());
+            buf.resize(buf.len() + rows * cols * 4, 0);
+        };
+        let mut b = b"TLID".to_vec();
+        for v in [1u32, n_mels as u32, d as u32, heads as u32, 0u32, n_langs as u32] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.push(2);
+        b.extend_from_slice(b"en");
+        b.resize(b.len() + n_mels * n_bins * 4, 0);
+        push_f32_mat(&mut b, d, n_mels * 3);
+        push_f32_mat(&mut b, d, 1);
+        push_f32_mat(&mut b, d, d * 3);
+        push_f32_mat(&mut b, d, 1);
+        push_f32_mat(&mut b, d, 1);
+        push_f32_mat(&mut b, d, 1);
+        push_f32_mat(&mut b, 1, d);
+        push_f32_mat(&mut b, 1, 1);
+        push_f32_mat(&mut b, d, 1);
+        push_f32_mat(&mut b, d, 1);
+        push_f32_mat(&mut b, n_langs, d);
+        push_f32_mat(&mut b, n_langs, 1);
+        b
+    }
+
+    #[test]
+    fn log_mel_rejects_non_80_mel_models() {
+        let audio = [0.0f32; 320];
+        let mut out = vec![-9.0f32; LOG_MEL_FLOATS];
+        for n_mels in [40usize, 128usize] {
+            let raw = minimal_tlid(n_mels);
+            let h = unsafe { tinylid_load(raw.as_ptr(), raw.len()) };
+            assert!(!h.is_null());
+            let rc = unsafe { tinylid_log_mel(h, audio.as_ptr(), audio.len(), 16_000, out.as_mut_ptr()) };
+            unsafe { tinylid_free(h) };
+            assert_eq!(rc, -1, "{n_mels}-mel model must be refused");
+            assert_eq!(out[0], -9.0, "buffer must remain untouched on rejection");
+        }
+        let raw80 = minimal_tlid(80);
+        let h80 = unsafe { tinylid_load(raw80.as_ptr(), raw80.len()) };
+        assert!(!h80.is_null());
+        let rc = unsafe { tinylid_log_mel(h80, audio.as_ptr(), audio.len(), 16_000, out.as_mut_ptr()) };
+        unsafe { tinylid_free(h80) };
+        assert_eq!(rc, 0, "80-mel model must succeed");
+    }
 }

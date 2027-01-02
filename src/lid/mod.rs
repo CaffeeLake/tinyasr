@@ -529,6 +529,12 @@ impl Model {
         }
     }
 
+    /// Number of mel bins this model computes.
+    #[cfg(feature = "c-api")]
+    pub(crate) fn n_mels(&self) -> usize {
+        self.n_mels
+    }
+
     /// Log-mel of the first 30 s of 16 kHz audio, zero-padded, channel-major (n_mels x 3000):
     /// the input of Whisper-style models such as Ear.
     pub fn log_mel_30s(&self, audio: &[f32]) -> Vec<f32> {
