@@ -31,6 +31,8 @@ cargo build --release --features c-api
 # include headers are at include/tinyasr.h and include/tinylid.h (language identification)
 ```
 
+The 32-bit ARM kernels are NEON, which Rust's `armv7` targets leave off: [`.cargo/config.toml`](.cargo/config.toml) turns it on for builds in this repository, a crate that depends on tinyasr has to do the same (or build with `RUSTFLAGS="-C target-feature=+neon"`).
+
 ### Models
 
 **Full Benchmark**: https://dkaraush.github.io/tinyasr/benchmark.html
