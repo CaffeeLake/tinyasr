@@ -327,11 +327,11 @@ impl Model {
             return Err("not a tinylid v1 model file");
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
+        if heads == 0 || d < 4 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs == 0 || n_langs > 4096 {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
-        if ffn.iter().any(|&f| f > 65536) {
+        if ffn.iter().any(|&f| f == 0 || f > 65536) {
             return Err("bad model header");
         }
         // A code may carry its close languages after a NUL ("uk\0ru"): older runtimes hand codes out NUL-terminated
@@ -1165,6 +1165,74 @@ mod restrict_tests {
         let s = resolve_sisters(&l, &names);
         let r = restrict_probs(&l, &s, &[0.3, 0.6, 0.1], &["ID", "uz-Cyrl"]);
         assert!((r[0] - 0.9).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
+
+    #[test]
+    fn rejects_corrupt_headers() {
+        let push_f32_mat = |buf: &mut Vec<u8>, rows: usize, cols: usize| {
+            buf.push(0); // f32
+            buf.extend_from_slice(&(rows as u32).to_le_bytes());
+            buf.extend_from_slice(&(cols as u32).to_le_bytes());
+            buf.resize(buf.len() + rows * cols * 4, 0);
+        };
+        let build = |n_mels: usize, d: usize, heads: usize, ffn: &[usize], n_langs: usize| -> Vec<u8> {
+            let mut b = b"TLID".to_vec();
+            for v in [1u32, n_mels as u32, d as u32, heads as u32, ffn.len() as u32, n_langs as u32] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for &f in ffn {
+                b.extend_from_slice(&(f as u32).to_le_bytes());
+            }
+            for _ in 0..n_langs {
+                b.push(2);
+                b.extend_from_slice(b"en");
+            }
+            b.resize(b.len() + n_mels * N_BINS * 4, 0); // mel_filters
+            push_f32_mat(&mut b, d, n_mels * 3); // conv1.w
+            push_f32_mat(&mut b, d, 1); // conv1.b
+            push_f32_mat(&mut b, d, d * 3); // conv2.w
+            push_f32_mat(&mut b, d, 1); // conv2.b
+            for &f in ffn {
+                push_f32_mat(&mut b, d, 1); // ln1.w
+                push_f32_mat(&mut b, d, 1); // ln1.b
+                push_f32_mat(&mut b, d, d); // q
+                push_f32_mat(&mut b, d, 1); // q_b
+                push_f32_mat(&mut b, d, d); // k
+                push_f32_mat(&mut b, d, d); // v
+                push_f32_mat(&mut b, d, 1); // v_b
+                push_f32_mat(&mut b, d, d); // o
+                push_f32_mat(&mut b, d, 1); // o_b
+                push_f32_mat(&mut b, d, 1); // ln2.w
+                push_f32_mat(&mut b, d, 1); // ln2.b
+                push_f32_mat(&mut b, f, d); // fc1
+                push_f32_mat(&mut b, f, 1); // fc1_b
+                push_f32_mat(&mut b, d, f); // fc2
+                push_f32_mat(&mut b, d, 1); // fc2_b
+            }
+            push_f32_mat(&mut b, d, 1); // ln_out.w
+            push_f32_mat(&mut b, d, 1); // ln_out.b
+            push_f32_mat(&mut b, 1, d); // pool
+            push_f32_mat(&mut b, 1, 1); // pool_b
+            push_f32_mat(&mut b, d, 1); // norm.w
+            push_f32_mat(&mut b, d, 1); // norm.b
+            push_f32_mat(&mut b, n_langs, d); // head.w
+            push_f32_mat(&mut b, n_langs, 1); // head.b
+            b
+        };
+
+        // d = 0 previously panicked with integer underflow in sinusoids() (or aborted on predict).
+        assert!(Model::from_bytes(&build(1, 0, 1, &[], 1)).is_err());
+        // d = 2 previously divided by zero in sinusoids(), producing NaN positional embeddings.
+        assert!(Model::from_bytes(&build(1, 2, 1, &[], 1)).is_err());
+        // n_langs = 0 must be rejected instead of producing an empty head / panicking on INT4.
+        assert!(Model::from_bytes(&build(1, 4, 1, &[], 0)).is_err());
+        // ffn = 0 previously passed header validation and panicked with div-by-zero on predict().
+        assert!(Model::from_bytes(&build(1, 4, 1, &[0], 1)).is_err());
+        // Minimal valid model loads and predicts finite probabilities summing to 1.
+        let m = Model::from_bytes(&build(1, 4, 1, &[4], 1)).expect("valid minimal tinylid");
+        let probs = m.predict(&[0.0; 320], Mode::Fast);
+        assert_eq!(probs.len(), 1);
+        assert!(probs[0].is_finite() && (probs[0] - 1.0).abs() < 1e-5);
     }
 }
 

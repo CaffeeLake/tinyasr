@@ -1730,7 +1730,7 @@ impl Model {
         // language (the fr-de model has no English block: its de must not write fr pieces); absent or 1: as before
         let first_all = w.cfg.get("first_block_all").is_none_or(|&v| v != 0);
         let out = (0..n as u32)
-            .map(|k| {
+            .map(|k| -> R<_> {
                 // shared block + English + the language's own block; a piece with a letter another language owns (ґ:
                 // Ukrainian; TZF6 Chinese: zh owns the Simplified-only characters, zh_tw the Traditional-only ones, so
                 // each code writes one script) only for the languages that own it
@@ -1744,6 +1744,9 @@ impl Model {
                 if !theirs.is_empty() {
                     ids.retain(|&i| !w.pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
                 }
+                if ids.first() != Some(&0) {
+                    return Err(SHAPE); // the blank (0) is every language's first output
+                }
                 let lw = match &jw {
                     Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
                     Err(jw) => {
@@ -1755,12 +1758,9 @@ impl Model {
                     }
                 };
                 let b = ids.iter().map(|&i| jb[i as usize]).collect();
-                (Linear { w: lw, b: Some(b) }, ids)
+                Ok((Linear { w: lw, b: Some(b) }, ids))
             })
-            .collect::<Vec<_>>();
-        if out.iter().any(|(_, ids)| ids.first() != Some(&0)) {
-            return Err(SHAPE); // the blank (0) is every language's first output
-        }
+            .collect::<R<Vec<_>>>()?;
         let joiner = Joiner { enc, dec: w.linear("joiner.decoder_proj", true, Some(jdim), dec_dim)?, out };
         let dur = if w.has("joiner.duration_linear.weight") { Some(w.linear("joiner.duration_linear", true, None, jdim)?) } else { None };
         if dur.as_ref().is_some_and(|d| d.n() < 2) {

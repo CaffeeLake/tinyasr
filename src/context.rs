@@ -94,11 +94,13 @@ impl ContextGraph {
                 continue;
             }
             let mut cur = 0usize;
+            let mut complete = true;
             for &tok in seq {
                 if let Some(&(_, next)) = nodes[cur].edges.iter().find(|&&(t, _)| t == tok) {
                     cur = next as usize;
                 } else {
                     if nodes.len() >= u16::MAX as usize {
+                        complete = false;
                         break;
                     }
                     let next = nodes.len() as u16;
@@ -108,7 +110,9 @@ impl ContextGraph {
                     cur = next as usize;
                 }
             }
-            is_end[cur] = true;
+            if complete {
+                is_end[cur] = true;
+            }
         }
 
         for n in &mut nodes {
@@ -135,18 +139,23 @@ impl ContextGraph {
             let u_edges = nodes[u].edges.clone();
             for &(tok, child) in &u_edges {
                 let c = child as usize;
-                if is_end[c] {
-                    nodes[c].output = u_pending + score;
-                    nodes[c].pending = 0.0;
-                } else {
-                    nodes[c].pending = u_pending + score;
-                }
                 let mut f = nodes[u].fail as usize;
                 while f != 0 && find_edge(&nodes[f].edges, tok).is_none() {
                     f = nodes[f].fail as usize;
                 }
                 let fail_target = find_edge(&nodes[f].edges, tok).unwrap_or(0);
                 nodes[c].fail = fail_target;
+                let avail = u_pending + score;
+                if is_end[c] {
+                    nodes[c].output = avail;
+                    nodes[c].pending = 0.0;
+                } else {
+                    // Propagate complete-phrase matches from the failure link (already visited at strictly smaller
+                    // depth) so overlapping suffix phrases are committed instead of refunded on mismatch or EOF.
+                    let commit = nodes[fail_target as usize].output.min(avail);
+                    nodes[c].output = commit;
+                    nodes[c].pending = avail - commit;
+                }
                 q.push_back(c);
             }
         }
@@ -518,6 +527,47 @@ mod tests {
         // Partial match cut off at EOF: 10 -> 20 -> finalize (must refund to exact 0.0!)
         let total_eof_partial = pd1 + pd2 + cg.finalize(p2);
         assert!(total_eof_partial.abs() < 1e-5, "expected 0.0 at EOF, got {total_eof_partial}");
+    }
+
+    #[test]
+    fn aho_corasick_preserves_complete_suffix_matches() {
+        let score_seq = |cg: &ContextGraph, toks: &[u32]| -> f32 {
+            let mut st = 0u16;
+            let mut total = 0.0f32;
+            for &tok in toks {
+                let (ns, d) = cg.step(st, tok);
+                st = ns;
+                total += d;
+            }
+            total + cg.finalize(st)
+        };
+
+        // Shorter biased phrase [20, 30] is a suffix of a prefix of [10, 20, 30, 40].
+        let cg = ContextGraph::from_token_seqs(&[vec![10, 20, 30, 40], vec![20, 30]], 64, 1.5);
+        // Mismatch after completing [20, 30] must refund only token 10, keeping +3.0 for [20, 30].
+        let got = score_seq(&cg, &[10, 20, 30, 99]);
+        assert!((got - 3.0).abs() < 1e-5, "expected +3.0 on [10,20,30,99], got {got}");
+        // EOF right after [10, 20, 30] must also keep +3.0 for [20, 30].
+        let got_eof = score_seq(&cg, &[10, 20, 30]);
+        assert!((got_eof - 3.0).abs() < 1e-5, "expected +3.0 on [10,20,30] EOF, got {got_eof}");
+        // Completing the full longer phrase [10, 20, 30, 40] must score exact +6.0 without double-counting.
+        let got_full = score_seq(&cg, &[10, 20, 30, 40, 99]);
+        assert!((got_full - 6.0).abs() < 1e-5, "expected +6.0 on [10,20,30,40,99], got {got_full}");
+        // Abandoned prefix without any complete suffix must still refund to exact 0.0.
+        let got_abort = score_seq(&cg, &[10, 20, 99]);
+        assert!(got_abort.abs() < 1e-5, "expected 0.0 on [10,20,99], got {got_abort}");
+
+        // Chained failure links: [3, 4] is a suffix of [2, 3, 4] which is a suffix of [1, 2, 3, 4].
+        let cg2 = ContextGraph::from_token_seqs(&[vec![1, 2, 3, 4, 5], vec![2, 3, 4, 6], vec![3, 4]], 64, 1.5);
+        assert!((score_seq(&cg2, &[1, 2, 3, 4, 99]) - 3.0).abs() < 1e-5);
+        assert!((score_seq(&cg2, &[1, 2, 3, 4, 6, 99]) - 6.0).abs() < 1e-5);
+        assert!((score_seq(&cg2, &[1, 2, 3, 4, 5, 99]) - 7.5).abs() < 1e-5);
+
+        // Nested extending suffixes: [2, 3] and [2, 3, 4] inside [1, 2, 3, 4, 5, 6].
+        // Must not over-commit token 1 when [2, 3, 4] extends [2, 3].
+        let cg3 = ContextGraph::from_token_seqs(&[vec![1, 2, 3, 4, 5, 6], vec![2, 3], vec![2, 3, 4]], 64, 1.0);
+        assert!((score_seq(&cg3, &[1, 2, 3, 4, 99]) - 3.0).abs() < 1e-5);
+        assert!((score_seq(&cg3, &[1, 2, 3, 4, 5, 6]) - 6.0).abs() < 1e-5);
     }
 
     #[test]
