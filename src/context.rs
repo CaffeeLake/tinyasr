@@ -64,6 +64,7 @@ impl ContextGraph {
         pieces: &[String], vocabs: &[Vec<u32>], phrases: &[&str], score: f32, lang: &str,
     ) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score.min(MAX_CONTEXT_SCORE) } else { DEFAULT_CONTEXT_SCORE };
+        let dotted_i = crate::text::is_dotted_i(lang);
         let mut bpe = BpeEncoder::new(pieces, vocabs);
         bpe.mandarin = is_mandarin(lang);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
@@ -76,11 +77,11 @@ impl ContextGraph {
             // Add original casing, lowercase, and title-case variants so cased models match mid-sentence & sentence-start.
             let mut variants: Vec<String> = Vec::with_capacity(3);
             variants.push(String::from(trimmed));
-            let lower = to_lower(trimmed);
+            let lower = to_lower(trimmed, dotted_i);
             if lower != trimmed {
                 variants.push(lower.clone());
             }
-            let titled = title_case(&lower);
+            let titled = title_case(&lower, dotted_i);
             if titled != trimmed && titled != lower {
                 variants.push(titled);
             }
@@ -327,6 +328,7 @@ pub fn extract_phrases(
     if max_phrases == 0 || sources.is_empty() || pieces.is_empty() {
         return Vec::new();
     }
+    let dotted_i = crate::text::is_dotted_i(lang);
     let mut bpe = BpeEncoder::new(pieces, vocabs);
     bpe.mandarin = is_mandarin(lang);
     let mut best: BTreeMap<String, (String, f32)> = BTreeMap::new(); // lower_key -> (display_form, score)
@@ -366,7 +368,7 @@ pub fn extract_phrases(
                 continue;
             }
 
-            let lower = to_lower(cleaned);
+            let lower = to_lower(cleaned, dotted_i);
             let Some(lower_ids) = bpe.encode_word(&lower) else {
                 prev_sent_end = ends_sent;
                 prev_title_word = None;
@@ -404,7 +406,7 @@ pub fn extract_phrases(
                         bigram.push_str(prev_w);
                         bigram.push(' ');
                         bigram.push_str(cleaned);
-                        let bigram_key = to_lower(&bigram);
+                        let bigram_key = to_lower(&bigram, dotted_i);
                         let score = src_weight * ((prev_n + n_pieces) as f32 + 1.5);
                         add_cand(bigram_key, bigram, score);
                     }
@@ -535,17 +537,15 @@ fn ortho_flags(s: &str, mid_sentence: bool) -> (bool, bool, bool) {
     (is_mid_cap, is_camel, is_acronym)
 }
 
-fn to_lower(s: &str) -> String {
+fn to_lower(s: &str, dotted_i: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        for lc in c.to_lowercase() {
-            out.push(lc);
-        }
+        crate::text::lower(c, dotted_i, &mut out);
     }
     out
 }
 
-fn title_case(s: &str) -> String {
+fn title_case(s: &str, dotted_i: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut cap_next = true;
     for c in s.chars() {
@@ -553,9 +553,7 @@ fn title_case(s: &str) -> String {
             out.push(c);
             cap_next = true;
         } else if cap_next {
-            for uc in c.to_uppercase() {
-                out.push(uc);
-            }
+            crate::text::upper(c, dotted_i, &mut out);
             cap_next = false;
         } else {
             out.push(c);
@@ -941,5 +939,37 @@ mod tests {
         // Non-Mandarin languages keep the leading "▁" boundary.
         let en = ContextGraph::from_phrases(&pieces, &vocabs, &["林岚"], 1.0, "en").unwrap();
         assert_eq!(en.step(0, 2).1, 0.0);
+    }
+
+    /// Turkish, Azerbaijani: a word with İ is kept (its Unicode lower case, "i\u{307}", has no piece),
+    /// and "istanbul" / "irem" title-case to "İstanbul" / "İrem", not "Istanbul" / "Irem".
+    #[test]
+    fn turkish_dotted_i() {
+        let mut pieces = vec![String::from("<blk>")];
+        for p in ["▁İ", "▁i", "rem", "▁I", "▁ı", "şık", "stan", "bul"] {
+            for (i, c) in p.char_indices() {
+                if pieces.len() == crate::text::EOU_TOKEN as usize {
+                    pieces.push("<eou>".into());
+                }
+                pieces.push(p[..i + c.len_utf8()].into());
+            }
+        }
+        let vocabs = [(1..pieces.len() as u32).collect()];
+        let id = |s: &str| pieces.iter().position(|p| p == s).unwrap() as u32;
+        let (cap_dotted, low_dotted, cap_dotless) = (id("▁İ"), id("▁i"), id("▁I"));
+
+        for lang in ["tr", "az"] {
+            assert_eq!(
+                extract_phrases(&pieces, &vocabs, &[("İrem Işık", 2.0)], 10, lang),
+                ["İrem Işık", "Işık", "İrem"],
+                "{lang}"
+            );
+            // "irem" and "istanbul" bias "İrem" / "İstanbul", not "Irem" / "Istanbul"
+            let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["irem", "istanbul"], 1.0, lang).unwrap();
+            assert_eq!([cap_dotted, low_dotted, cap_dotless].map(|t| cg.step(0, t).1), [1.0, 1.0, 0.0], "{lang}");
+        }
+        // Non-dotted-i language still title-cases "istanbul" -> "Istanbul" (dotless I).
+        let en = ContextGraph::from_phrases(&pieces, &vocabs, &["istanbul"], 1.0, "en").unwrap();
+        assert_eq!([cap_dotted, low_dotted, cap_dotless].map(|t| en.step(0, t).1), [0.0, 1.0, 1.0]);
     }
 }

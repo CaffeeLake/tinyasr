@@ -1638,6 +1638,11 @@ pub enum Units {
 }
 
 impl LangInfo {
+    /// Turkish and Azerbaijani: i / İ and ı / I are two letters, not one (see `text::lower`, `text::upper`).
+    pub(crate) fn dotted_i(&self) -> bool {
+        crate::text::is_dotted_i(&self.code)
+    }
+
     pub(crate) fn new(code: &str) -> LangInfo {
         LangInfo { code: code.into(), code0: crate::compat::cat2(code, "\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
                    ends: String::new(), trim: String::new() }

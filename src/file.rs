@@ -510,7 +510,7 @@ impl Transcription<'_> {
             }
             let raw_ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
             if pnc.is_none() && self.ended {
-                ws[0].w = cap(&ws[0].w);
+                ws[0].w = cap(&ws[0].w, &self.m.asr.langs[self.lang]);
             }
             let mut out = self.out(&balance_quotes(ws));
             let lang_info = &self.m.asr.langs[self.lang];
@@ -538,7 +538,7 @@ impl Transcription<'_> {
                         let mut alpha = w.text.chars().skip_while(|c| !c.is_alphanumeric());
                         let first_lower = alpha.next().is_some_and(|c| c.is_lowercase());
                         if first_lower && !alpha.any(|c| c.is_uppercase()) {
-                            w.text = cap(&w.text);
+                            w.text = cap(&w.text, lang_info);
                         }
                     }
                 }

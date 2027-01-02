@@ -279,12 +279,35 @@ pub fn trim_trail<'a>(w: &'a str, lang: &LangInfo) -> &'a str {
     w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛') || lang.trim.contains(c))
 }
 
+/// Turkish and Azerbaijani: i / İ and ı / I are two letters, not one (see [`lower`], [`upper`]).
+pub fn is_dotted_i(lang: &str) -> bool {
+    lang.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("tr") || b.eq_ignore_ascii_case("az"))
+}
+
+/// `c` in lower case. `dotted_i` (Turkish, Azerbaijani; [`is_dotted_i`]): İ -> i and I -> ı. Unicode's default
+/// makes "i\u{307}" of İ, which no model piece writes, and i of I.
+pub fn lower(c: char, dotted_i: bool, out: &mut String) {
+    match c {
+        'İ' if dotted_i => out.push('i'),
+        'I' if dotted_i => out.push('ı'),
+        c => out.extend(c.to_lowercase()),
+    }
+}
+
+/// `c` in upper case. `dotted_i`: i -> İ (ı -> I is Unicode's default).
+pub fn upper(c: char, dotted_i: bool, out: &mut String) {
+    match c {
+        'i' if dotted_i => out.push('İ'),
+        c => out.extend(c.to_uppercase()),
+    }
+}
+
 /// The first letter in upper case (not after a digit: "20th").
-pub fn cap(w: &str) -> String {
+pub fn cap(w: &str, lang: &LangInfo) -> String {
     match w.char_indices().find(|(_, c)| c.is_alphanumeric()) {
         Some((i, c)) if c.is_alphabetic() => {
             let mut s = String::from(&w[..i]);
-            s.extend(c.to_uppercase());
+            upper(c, lang.dotted_i(), &mut s);
             s.push_str(&w[i + c.len_utf8()..]);
             s
         }
@@ -392,9 +415,16 @@ mod tests {
 
     #[test]
     fn caps() {
-        assert_eq!(cap("20th"), "20th");
-        assert_eq!(cap("«привет»"), "«Привет»");
         let ru = LangInfo::new("ru");
+        assert_eq!(cap("20th", &ru), "20th");
+        assert_eq!(cap("«привет»", &ru), "«Привет»");
+        for (code, w) in [("tr", "İyi"), ("az", "İyi"), ("en", "Iyi")] {
+            assert_eq!(cap("iyi", &LangInfo::new(code)), w, "{code}");
+        }
+        assert_eq!(cap("istanbul", &LangInfo::new("tr")), "İstanbul");
+        assert_eq!(cap("istanbul", &LangInfo::new("az")), "İstanbul");
+        assert_eq!(cap("istanbul", &LangInfo::new("en")), "Istanbul");
+        assert_eq!(cap("ışık", &LangInfo::new("tr")), "Işık");
         assert!(is_end("конец.»", &ru) && is_end("да?", &ru) && !is_end("так,", &ru));
         let mut zh = LangInfo::new("zh");
         zh.ends = "。？！".into();

@@ -311,7 +311,7 @@ impl<'m> Session<'m> {
     /// Capital after . ? ! (the re-decode sees the frozen sentence as left context and often continues it in
     /// lowercase).
     fn cap_first(&self, ws: &[W]) -> Vec<Word> {
-        self.out(ws, ws.iter().enumerate().map(|(i, w)| if i == 0 && self.ended { cap(&w.w) } else { w.w.clone() }), self.last_end)
+        self.out(ws, ws.iter().enumerate().map(|(i, w)| if i == 0 && self.ended { cap(&w.w, &self.m.asr.langs[self.lang]) } else { w.w.clone() }), self.last_end)
     }
 
     fn pnc(&self) -> Option<&'m crate::tpnc::Tpnc> {
@@ -343,7 +343,7 @@ impl<'m> Session<'m> {
         let mut tail: Vec<Word> = self.out(&tw, tw.iter().map(|w| w.w.clone()), from);
         if pnc_live.is_none() && self.open.is_empty() && self.ended {
             if let Some(w) = tail.iter_mut().find(|w| w.text.chars().any(|c| c.is_alphanumeric())) {
-                w.text = cap(&w.text);
+                w.text = cap(&w.text, &self.m.asr.langs[self.lang]);
             }
         }
         let mut key = String::new();
@@ -505,7 +505,7 @@ impl<'m> Session<'m> {
         let mut ws = self.open[..n].to_vec();
         let pnc = self.pnc();
         if pnc.is_none() && self.ended {
-            ws[0].w = cap(&ws[0].w);
+            ws[0].w = cap(&ws[0].w, &self.m.asr.langs[self.lang]);
         }
         let ws = balance_quotes(ws);
         let mut words = self.out(&ws, ws.iter().map(|w| w.w.clone()), self.last_end);
@@ -534,7 +534,7 @@ impl<'m> Session<'m> {
                     let mut alpha = w.text.chars().skip_while(|c| !c.is_alphanumeric());
                     let first_lower = alpha.next().is_some_and(|c| c.is_lowercase());
                     if first_lower && !alpha.any(|c| c.is_uppercase()) {
-                        w.text = cap(&w.text);
+                        w.text = cap(&w.text, lang);
                     }
                 }
             }
