@@ -1620,9 +1620,9 @@ pub struct LangInfo {
     pub own: String,
     /// The timed units of a word ("lang.K.units": "word", "char", "khmer"; the TZF3 "lang.K.syllables" = 1 is Khmer).
     pub units: Units,
-    /// Marks that end a sentence besides . ? ! … ។ ؟ ("lang.K.ends", Chinese 。？！).
+    /// Marks that end a sentence besides . ? ! … ។ ؟ । ။ ։ 。 ። ፧ ("lang.K.ends", Chinese 。？！).
     pub ends: String,
-    /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ("lang.K.trim", Chinese ，、；：).
+    /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ፣ ፤ ፥ ፦ ፡ ("lang.K.trim", Chinese ，、；：).
     pub trim: String,
 }
 
@@ -1684,7 +1684,16 @@ fn file_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
         .map(|k| {
             let code = w.text.get(&crate::compat::cat_idx("lang.", k, "")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
             let mut l = LangInfo::new(code);
-            l.full_stop = one(k, "full_stop").unwrap_or('.');
+            let default_stop = if code
+                .split(['-', '_'])
+                .next()
+                .is_some_and(|b| b.eq_ignore_ascii_case("am") || b.eq_ignore_ascii_case("ti"))
+            {
+                '።'
+            } else {
+                '.'
+            };
+            l.full_stop = one(k, "full_stop").unwrap_or(default_stop);
             l.quotes = w.text.get(&crate::compat::cat_idx("lang.", k, ".quotes")).and_then(|q| {
                 let mut c = q.chars();
                 Some((c.next()?, c.next()?))
@@ -3034,6 +3043,23 @@ mod tests {
         assert!(!lost(4, 8));
         assert!(!lost(8, 6)); // the beam's own text otherwise, also when shorter
         assert!(!lost(0, 0));
+    }
+
+    #[test]
+    fn ethiopic_default_full_stop() {
+        let w = Tensors {
+            cfg: BTreeMap::new(),
+            text: map(&[("lang.0", "am"), ("lang.1", "ti"), ("lang.2", "en"), ("lang.3", "am"), ("lang.3.full_stop", ".")]),
+            t: BTreeMap::new(),
+            src: Source::Bytes(&[]),
+            pieces: Vec::new(),
+            pnc_slice: None,
+        };
+        let langs = file_langs(&w, 4).unwrap();
+        assert_eq!(langs[0].full_stop, '።');
+        assert_eq!(langs[1].full_stop, '።');
+        assert_eq!(langs[2].full_stop, '.');
+        assert_eq!(langs[3].full_stop, '.');
     }
 
     #[test]

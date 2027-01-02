@@ -418,7 +418,7 @@ impl TinyPar {
             let sc = &mut feat[3 * EMB_DIM..3 * EMB_DIM + N_SCALARS];
             sc[0] = (1.0 + clen).ln() / 5.0;
             sc[1] = (1.0 + wlen).ln() / 4.0;
-            sc[2] = if matches!(last_ch, '?' | '؟' | '？') { 1.0 } else { 0.0 };
+            sc[2] = if matches!(last_ch, '?' | '؟' | '？' | '፧') { 1.0 } else { 0.0 };
             sc[3] = if matches!(last_ch, '!' | '！') { 1.0 } else { 0.0 };
             sc[4] = if last_ch == ':' { 1.0 } else { 0.0 };
             sc[5] = if s.ends_with("...") || s.ends_with('…') { 1.0 } else { 0.0 };
@@ -720,7 +720,7 @@ fn is_sentence_boundary(word: &str, next: Option<&str>) -> bool {
     let Some(c) = t.chars().last() else {
         return false;
     };
-    if matches!(c, '!' | '?' | '。' | '？' | '！' | '؟' | '।' | '॥' | '។' | '៕' | '။' | '።' | '։' | '۔' | '།') {
+    if matches!(c, '!' | '?' | '。' | '？' | '！' | '؟' | '।' | '॥' | '។' | '៕' | '။' | '።' | '፧' | '։' | '۔' | '།') {
         return true;
     }
     if c != '.' {
@@ -1188,6 +1188,15 @@ mod tests {
         let ws = |s: &str| -> Vec<Word> { s.split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect() };
         assert_eq!(ParaState::split_texts(&ws("დღეს კარგი ამინდია. ხვალ წვიმა იქნება.")), ["დღეს კარგი ამინდია.", "ხვალ წვიმა იქნება."]);
         assert_eq!(ParaState::split_texts(&ws("т.е. обычную модель. Затем дальше.")), ["т.е. обычную модель.", "Затем дальше."]);
+    }
+
+    /// Ethiopic full stop (።) and question mark (፧) end sentences.
+    #[test]
+    fn splits_ethiopic_sentences() {
+        let ws = |s: &str| -> Vec<Word> { s.split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect() };
+        assert!(is_sent_end("ይችላል።"));
+        assert!(is_sent_end("ምንድን፧"));
+        assert_eq!(ParaState::split_texts(&ws("ምንድን፧ ምንም። አዎ።")), ["ምንድን፧", "ምንም።", "አዎ።"]);
     }
 
     #[test]

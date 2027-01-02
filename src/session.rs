@@ -1196,6 +1196,17 @@ mod tests {
             }
             assert!(open_end("konec.", &l) && open_end(&show_quotes("konec»".into(), &l), &l));
         }
+        // non-Latin full stops stay closed (no double stop or trailing ellipsis)
+        for (code, w) in [("bn", "ভালো।"), ("pa", "ਹੈ।"), ("my", "တယ်။"), ("hy", "է։"), ("ja", "です。")] {
+            assert!(!open_end(w, &LangInfo::new(code)), "{code}");
+        }
+        let am = LangInfo { full_stop: '።', ..LangInfo::new("am") };
+        for w in ["ይችላል", "ይችላል።", "ከእንጨት፣", "ነገር፤"] {
+            assert!(open_end(w, &am), "{w}");
+            assert_eq!(close(w, false, &am), alloc::format!("{}...", w.trim_end_matches(['።', '፣', '፤'])), "{w}");
+            assert_eq!(close(w, true, &am), alloc::format!("{}።", w.trim_end_matches(['።', '፣', '፤'])), "{w}");
+        }
+        assert!(!open_end("ምንድን፧", &am));
     }
 
     #[test]

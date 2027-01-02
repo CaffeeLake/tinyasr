@@ -289,11 +289,12 @@ pub fn heard_until(w: &mut W, t: f64) {
 /// How late the transducer writes a word after its sound (s): measured on FLEURS against the speech's own starts and ends.
 const LAG: f64 = 0.32;
 
-/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟, Bengali and Punjabi ।, Burmese ။, Armenian ։, Japanese 。)
-/// or one of the language's own ends from the model file ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
+/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟, Bengali and Punjabi ।, Burmese ။, Armenian ։, Japanese 。,
+/// Ethiopic ። ፧) or one of the language's own ends from the model file ("lang.K.ends", Chinese 。？！),
+/// optionally followed by a closing quote.
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
     let w = w.strip_suffix(['"', '»']).unwrap_or(w);
-    w.ends_with(['.', '?', '!', '…', '។', '؟', '।', '။', '։', '。'])
+    w.ends_with(['.', '?', '!', '…', '។', '؟', '।', '။', '։', '。', '።', '፧'])
         || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
 }
 
@@ -311,10 +312,13 @@ pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
     }
 }
 
-/// Without trailing , ; : — – - (Persian ، ؛) or the language's own marks from the model file ("lang.K.trim",
-/// Chinese ，、；：).
+/// Without trailing , ; : — – - (Persian ، ؛, Ethiopic ፣ ፤ ፥ ፦ ፡) or the language's own marks from the model file
+/// ("lang.K.trim", Chinese ，、；：).
 pub fn trim_trail<'a>(w: &'a str, lang: &LangInfo) -> &'a str {
-    w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛') || lang.trim.contains(c))
+    w.trim_end_matches(|c: char| {
+        matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛' | '፣' | '፤' | '፥' | '፦' | '፡')
+            || lang.trim.contains(c)
+    })
 }
 
 /// Turkish and Azerbaijani: i / İ and ı / I are two letters, not one (see [`lower`], [`upper`]).
@@ -536,5 +540,21 @@ mod tests {
             let lang = LangInfo::new(code);
             assert!(is_end(w, &lang), "{code}");
         }
+    }
+
+    #[test]
+    fn ethiopic_punctuation() {
+        let am = LangInfo { full_stop: '።', ..LangInfo::new("am") };
+        assert!(is_end("ይችላል።", &am));
+        assert!(is_end("ምንድን፧", &am));
+        assert!(is_end("ይችላል።»", &am));
+        assert!(!is_end("ከእንጨት፣", &am));
+        assert!(!is_end("ነገር፤", &am));
+        assert_eq!(trim_trail("ከእንጨት፣", &am), "ከእንጨት");
+        assert_eq!(trim_trail("ነገር፤", &am), "ነገር");
+        assert_eq!(trim_trail("ቃል፥", &am), "ቃል");
+        assert_eq!(trim_trail("ርዕስ፦", &am), "ርዕስ");
+        assert_eq!(trim_trail("ቃል፡", &am), "ቃል");
+        assert_eq!(end_mark(&am), '።');
     }
 }
