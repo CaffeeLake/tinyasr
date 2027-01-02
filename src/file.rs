@@ -7,7 +7,7 @@
 //! each pause, as live), or 3 s of silence; at most 20 s. It is decoded with the live session's pause compression and
 //! left context (a piece the head ended: from the encoder output the head read, `next_here`); a piece cut at 20 s
 //! keeps its words up to the last . ? ! (else up to its longest pause) and the rest is decoded again with the next
-//! piece, as the live session does.
+//! piece, as the live session does (see [`join_cut`] for words only the first decoding wrote).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use crate::model::Token;
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, frozen_tail, is_abbrev_dot, longest_pause, open_end, without_context};
-use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, norm, show_quotes, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
@@ -24,6 +24,9 @@ const LONG: usize = 75;
 /// Frames of silence (1 s) kept before speech the VAD has not flagged yet: what `compress` keeps before a piece's first
 /// speech when the audio is given whole.
 const LEAD: usize = 25;
+/// Audio a decoding must have heard after a word at the end of a piece cut short for the word to count (s). With under
+/// 0.25 s, one in five is another word once the rest is heard; from here on, one in forty.
+const HEARD_OUT: f64 = 0.8;
 /// Maximum left context frames a subsequent piece may request (4 s).
 const MAX_CTX: usize = (4 * SR / FR) as usize;
 
@@ -46,6 +49,7 @@ pub struct Transcription<'m> {
     ended: bool,
     last_end: f64, // end of the last word given out (s)
     last_frozen: Vec<(f64, String)>, // the last few words given out, as live
+    rest: Vec<W>, // what the piece before, cut short, wrote after its cut
     para: crate::tinypar::ParaState,
     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
@@ -64,7 +68,7 @@ impl<'m> Transcription<'m> {
         Ok(Transcription {
             m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
             vad: VadState::new(), vad_in: false, vad_done: 0,
-            lang, beam: beam.clamp(1, crate::model::MAX_BEAM), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0, last_frozen: Vec::new(),
+            lang, beam: beam.clamp(1, crate::model::MAX_BEAM), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0, last_frozen: Vec::new(), rest: Vec::new(),
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
         })
@@ -278,13 +282,41 @@ impl Transcription<'_> {
         let long = long_silence(share);
         loop {
             let Some(first) = self.speech_from(self.open0) else {
+                let quiet = n.saturating_sub(self.open0);
                 if self.audio_eof {
+                    if !self.rest.is_empty() {
+                        let mut ws = core::mem::take(&mut self.rest);
+                        let pnc = self.m.asr.pnc.as_ref().filter(|p| p.applies_to(self.m.code(self.lang)));
+                        let end = quiet >= long;
+                        if end && pnc.is_none() {
+                            if let Some(last) = ws.last_mut() {
+                                if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
+                                    last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
+                                }
+                            }
+                        }
+                        let pnc_eou = if end || (pnc.is_some() && (quiet >= PAD as usize || !share)) { Some(true) } else { None };
+                        return Some(self.finish_piece(ws, n, 0, pnc_eou, false, false, quiet));
+                    }
                     // No more speech can follow, so the trailing silence counts toward progress.
                     self.open0 = n;
                 } else {
+                    if !self.rest.is_empty() && quiet >= long {
+                        let mut ws = core::mem::take(&mut self.rest);
+                        let pnc = self.m.asr.pnc.as_ref().filter(|p| p.applies_to(self.m.code(self.lang)));
+                        if pnc.is_none() {
+                            if let Some(last) = ws.last_mut() {
+                                if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
+                                    last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
+                                }
+                            }
+                        }
+                        let next = self.open0.max(n.saturating_sub(LEAD));
+                        return Some(self.finish_piece(ws, next, 0, Some(true), false, false, quiet));
+                    }
                     // After a full silence cut (3 s with a head, 1.6 s without), left context from the previous piece
                     // is stale: clear it so long silent stretches after a cut don't grow the audio buffer unboundedly.
-                    if self.ctx > 0 && n.saturating_sub(self.open0) >= long {
+                    if self.ctx > 0 && quiet >= long {
                         self.ctx = 0;
                     }
                     if self.ctx == 0 {
@@ -401,10 +433,9 @@ impl Transcription<'_> {
             };
             // the left context's own words are dropped
             let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
-            let mut ws = without_context(words(&self.m.asr.pieces, &tk, 0.0), o0, &self.last_frozen, None);
-            if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
-                heard_until(w, t);
-            }
+            let rest = core::mem::take(&mut self.rest);
+            let ws = without_context(words(&self.m.asr.pieces, &tk, 0.0), o0, &self.last_frozen, rest.first());
+            let mut ws = join_cut(rest, ws, heard);
             let pnc = self.m.asr.pnc.as_ref().filter(|p| p.applies_to(self.m.code(self.lang)));
             let mut pnc_eou: Option<bool> = None;
             let mut pnc_unfinished = false;
@@ -503,7 +534,8 @@ impl Transcription<'_> {
                 }
             };
             let next = next.max(self.open0 + 1);
-            ws.truncate(keep);
+            self.rest = ws.split_off(keep);
+            self.rest.retain(|w| w.te + HEARD_OUT <= (b as i64 * FR) as f64 / SR as f64);
             if ws.is_empty() {
                 self.open0 = next;
                 self.ctx = ctx;
@@ -511,66 +543,95 @@ impl Transcription<'_> {
                 self.drain_old();
                 continue;
             }
-            self.last_frozen = frozen_tail(&ws);
-            let raw_ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
-            if pnc.is_none() && self.ended {
-                ws[0].w = cap(&ws[0].w, &self.m.asr.langs[self.lang]);
-            }
-            let mut out = self.out(&balance_quotes(ws));
-            let lang_info = &self.m.asr.langs[self.lang];
-            if let Some(pnc) = pnc {
-                let trailing_silence_s = if pnc_eou == Some(true) {
-                    (quiet as i64 * FR) as f32 / SR as f32
-                } else {
-                    0.0
-                };
-                pnc.apply_words_with_options(
-                    &mut out,
-                    crate::tpnc::TpncOptions {
-                        is_eou: pnc_eou,
-                        streaming: pnc_suppress_end,
-                        allow_open_quotes: false,
-                        use_timestamps: false,
-                        trailing_silence_s,
-                        emit_quotes: true,
-                        suppress_whole_utt_quotes: true,
-                    },
-                );
-                out.retain(|w| !w.text.is_empty());
-                if self.ended {
-                    if let Some(w) = out.iter_mut().find(|w| w.text.chars().any(|c| c.is_alphanumeric())) {
-                        let mut alpha = w.text.chars().skip_while(|c| !c.is_alphanumeric());
-                        let first_lower = alpha.next().is_some_and(|c| c.is_lowercase());
-                        if first_lower && !alpha.any(|c| c.is_uppercase()) {
-                            w.text = cap(&w.text, lang_info);
-                        }
-                    }
-                }
-                if pnc_unfinished {
-                    if let Some(last) = out.last_mut().filter(|w| open_end(&w.text, lang_info)) {
-                        last.text = close(&last.text, false, lang_info);
-                    }
-                } else if pnc_eou == Some(true) {
-                    if let Some(last) = out.last_mut() {
-                        if !is_end(&last.text, lang_info) {
-                            last.text = crate::compat::cat_char(trim_trail(&last.text, lang_info), end_mark(lang_info));
-                        }
-                    }
-                }
-            }
-            let ended = if pnc.is_some() {
-                out.last().is_some_and(|w| is_end(&w.text, lang_info))
-            } else {
-                raw_ended
-            };
-            self.open0 = next;
-            self.ctx = ctx;
-            self.eou_tried_to = 0;
-            self.drain_old();
-            self.ended = ended;
-            return Some(out);
+            return Some(self.finish_piece(ws, next, ctx, pnc_eou, pnc_unfinished, pnc_suppress_end, quiet));
         }
     }
+
+    fn finish_piece(
+        &mut self,
+        mut ws: Vec<W>,
+        next: usize,
+        ctx: usize,
+        pnc_eou: Option<bool>,
+        pnc_unfinished: bool,
+        pnc_suppress_end: bool,
+        quiet: usize,
+    ) -> Vec<Word> {
+        let pnc = self.m.asr.pnc.as_ref().filter(|p| p.applies_to(self.m.code(self.lang)));
+        self.last_frozen = frozen_tail(&ws);
+        let raw_ended = is_end(&ws[ws.len() - 1].w, &self.m.asr.langs[self.lang]);
+        if pnc.is_none() && self.ended {
+            ws[0].w = cap(&ws[0].w, &self.m.asr.langs[self.lang]);
+        }
+        let mut out = self.out(&balance_quotes(ws));
+        let lang_info = &self.m.asr.langs[self.lang];
+        if let Some(pnc) = pnc {
+            let trailing_silence_s = if pnc_eou == Some(true) {
+                (quiet as i64 * FR) as f32 / SR as f32
+            } else {
+                0.0
+            };
+            pnc.apply_words_with_options(
+                &mut out,
+                crate::tpnc::TpncOptions {
+                    is_eou: pnc_eou,
+                    streaming: pnc_suppress_end,
+                    allow_open_quotes: false,
+                    use_timestamps: false,
+                    trailing_silence_s,
+                    emit_quotes: true,
+                    suppress_whole_utt_quotes: true,
+                },
+            );
+            out.retain(|w| !w.text.is_empty());
+            if self.ended {
+                if let Some(w) = out.iter_mut().find(|w| w.text.chars().any(|c| c.is_alphanumeric())) {
+                    let mut alpha = w.text.chars().skip_while(|c| !c.is_alphanumeric());
+                    let first_lower = alpha.next().is_some_and(|c| c.is_lowercase());
+                    if first_lower && !alpha.any(|c| c.is_uppercase()) {
+                        w.text = cap(&w.text, lang_info);
+                    }
+                }
+            }
+            if pnc_unfinished {
+                if let Some(last) = out.last_mut().filter(|w| open_end(&w.text, lang_info)) {
+                    last.text = close(&last.text, false, lang_info);
+                }
+            } else if pnc_eou == Some(true) {
+                if let Some(last) = out.last_mut() {
+                    if !is_end(&last.text, lang_info) {
+                        last.text = crate::compat::cat_char(trim_trail(&last.text, lang_info), end_mark(lang_info));
+                    }
+                }
+            }
+        }
+        let ended = if pnc.is_some() {
+            out.last().is_some_and(|w| is_end(&w.text, lang_info))
+        } else {
+            raw_ended
+        };
+        self.open0 = next;
+        self.ctx = ctx;
+        self.eou_tried_to = 0;
+        self.drain_old();
+        self.ended = ended;
+        out
+    }
+}
+
+/// The words `ws` of a piece that starts at a cut, after those the piece before had written there (`rest`) and this
+/// decoding did not: it hears at most 4 s of what was said before the cut, and now and then leaves out the first words,
+/// or times the first one before the cut. `heard_until` runs on `ws` before joining so an empty new decoding never
+/// stretches a stale `rest` word's end timestamp.
+fn join_cut(mut rest: Vec<W>, mut ws: Vec<W>, heard: Option<f64>) -> Vec<W> {
+    if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
+        heard_until(w, t);
+    }
+    let t1 = ws.first().map_or(f64::INFINITY, |w| w.t - 0.1);
+    let again = |w: &W| ws.iter().any(|o| (o.te - w.te).abs() < 0.5 && norm(&o.w) == norm(&w.w));
+    rest.retain(|w| w.te < t1 && !again(w));
+    rest.append(&mut ws);
+    rest
 }
 
 /// Silence frames before a sentence cut (3.0 s with an EOU head, 1.6 s without, matching `Session`).
@@ -617,6 +678,39 @@ mod tests {
         let sent2_close = vec![mk("Correct.", 15.92, 15.92), mk("We", 16.32, 16.32)];
         let got_with_prev: Vec<String> = without_context(sent2_close, o0_sent, &sent_frozen, Some(&sent1[3])).into_iter().map(|w| w.w).collect();
         assert_eq!(got_with_prev, ["We"]);
+    }
+
+    #[test]
+    fn words_lost_at_a_cut_stay_and_empty_decode_does_not_stretch_rest() {
+        let ws = |l: &[(&str, f64, f64)]| {
+            l.iter().map(|&(w, t, te)| W { w: w.into(), t, te, tw: te, ..W::default() }).collect::<Vec<_>>()
+        };
+        let join = |rest: &[(&str, f64, f64)], new: &[(&str, f64, f64)]| {
+            join_cut(ws(rest), ws(new), None).iter().map(|w| w.w.as_str()).collect::<Vec<_>>().join(" ")
+        };
+        let rest = [("Xullas,", 3.08, 3.72), ("avia", 5.0, 5.24), ("chiptalar", 5.48, 5.96)];
+        // left out (or timed before the cut, and so dropped): it stays, the words written again come from the new decoding
+        assert_eq!(join(&rest, &[("aviachiptalar", 5.0, 5.96), ("sotib", 6.12, 6.28)]), "Xullas, aviachiptalar sotib");
+        // written again: as in the new decoding
+        assert_eq!(join(&rest, &[("Xullas", 3.04, 3.72), ("avia", 5.0, 5.24)]), "Xullas avia");
+        // also when it is timed a little later
+        assert_eq!(join(&[("But", 28.16, 28.16)], &[("But", 28.28, 28.28), ("whenever", 28.6, 28.84)]), "But whenever");
+        // nothing written at all
+        assert_eq!(join(&rest, &[]), "Xullas, avia chiptalar");
+        assert_eq!(join(&[], &[("a", 1.0, 1.0)]), "a");
+
+        // Critical regression check: when the new decoding is empty and `join_cut` falls back to `rest`,
+        // `heard_until` must NOT stretch the stale `rest` word's timestamp to the new window's `heard` time!
+        let fallback = join_cut(ws(&rest), Vec::new(), Some(22.0));
+        assert_eq!(fallback.len(), 3);
+        assert!((fallback[2].tw - 5.96).abs() < 1e-9, "stale rest word stretched to {}", fallback[2].tw);
+
+        // When the new decoding IS non-empty, `heard_until` still extends the newly decoded window's last word
+        // without touching any prepended `rest` word.
+        let extended = join_cut(ws(&rest), ws(&[("sotib", 6.12, 6.28)]), Some(7.0));
+        assert_eq!(extended.len(), 4);
+        assert!((extended[2].tw - 5.96).abs() < 1e-9);
+        assert!(extended[3].tw > 7.0, "new window's last word should be extended by heard_until");
     }
 
     #[cfg(feature = "std")]
