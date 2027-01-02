@@ -323,8 +323,9 @@ impl<'m> Session<'m> {
         // stream words after the last word the re-decode wrote (not after the audio it saw: if it wrote nothing for
         // the end, the stream's words stay)
         let o0 = self.open0 as f64 / SR as f64;
-        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
-        let mut tw: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0).collect();
+        let after = self.open.last().map(|w| w.te + 0.04);
+        let mode = self.m.asr.langs[self.lang].units;
+        let mut tw = display_tail(self.stream_words(), mode, o0, after);
         dedup_stream_tail(&mut tw, &self.open, &self.last_frozen);
         tw
     }
@@ -643,9 +644,11 @@ impl<'m> Session<'m> {
             self.redecode(true);
         }
         let o0 = self.open0 as f64 / SR as f64;
-        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
+        let after = self.open.last().map(|w| w.te + 0.04);
         let lim = p0 as f64 / SR as f64 + 0.5;
-        let mut extra: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim).collect();
+        let mode = self.m.asr.langs[self.lang].units;
+        let mut extra = display_tail(self.stream_words(), mode, o0, after);
+        extra.retain(|w| w.t < lim);
         dedup_stream_tail(&mut extra, &self.open, &self.last_frozen);
         self.open.extend(extra);
         self.spoke = false;
@@ -961,6 +964,27 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
     if finished { crate::compat::cat_char(base, end_mark(lang)) } else { crate::compat::cat2(base, "...") }
 }
 
+/// A Mandarin word can span a commit. Split only that word into timed units before
+/// filtering: a trailing comma belongs to the old character, an opening quote to the next.
+/// Once a full pass supplies open text, keep the original word filter to avoid
+/// repeating its last characters when the two passes disagree on timing.
+fn display_tail(ws: Vec<W>, mode: crate::model::Units, cut: f64, after: Option<f64>) -> Vec<W> {
+    let mut tail = Vec::new();
+    for w in ws {
+        if w.t >= cut && w.t >= after.unwrap_or(cut) {
+            tail.push(w);
+        } else if after.is_none() && mode == crate::model::Units::Char && w.t < cut && w.te >= cut {
+            let mut suffix = units(vec![w], mode).into_iter().filter(|u| u.t >= cut);
+            if let Some(mut first) = suffix.next() {
+                first.join = false;
+                tail.push(first);
+                tail.extend(suffix);
+            }
+        }
+    }
+    tail
+}
+
 /// The full pass times a word earlier than the stream: the stream's copy of the re-decode's last words (or
 /// a partial word piece like "дума" after "думаешь?") can pass the time filter and appear twice in partials
 /// or end-of-sentence commits. Drop leading stream words that repeat or prefix-match the last open (or
@@ -1187,6 +1211,33 @@ mod tests {
         assert!(!keep_open_word(&sample_word("Right,", 15.84), 15.94, &frozen, Some(&prev)));
         assert!(!keep_open_word(&sample_word("Correct.", 15.84), 15.94, &frozen, Some(&prev)));
         assert!(keep_open_word(&sample_word("We", 16.32), 15.94, &frozen, Some(&prev)));
+    }
+
+    #[test]
+    fn mandarin_tail_across_commit() {
+        use crate::model::Units;
+        let pieces = ["旧", "，", "重", "点", "。"].map(String::from);
+        let tokens = [0, 1, 2, 3, 4].map(|id| Token { id, frame: 24 + id, logp: 0.0 });
+        let stream = |n| words(&pieces, &tokens[..n], 0.0);
+        assert!(display_tail(stream(2), Units::Char, 1.0, None).is_empty());
+        let mut tail = display_tail(stream(5), Units::Char, 1.0, None);
+        assert_eq!(tail.len(), 2);
+        assert_eq!((&*tail[0].w, tail[0].t, tail[0].join), ("重", 1.04, false));
+        assert_eq!((&*tail[1].w, tail[1].join), ("点。", true));
+        // Survives `dedup_stream_tail` after committing "旧。".
+        dedup_stream_tail(&mut tail, &[], &[(0.96, norm("旧。"))]);
+        assert_eq!(tail.len(), 2);
+        assert!(display_tail(stream(5), Units::Word, 1.0, None).is_empty());
+        assert!(display_tail(stream(5), Units::Char, 1.0, Some(1.08)).is_empty());
+    }
+
+    #[test]
+    fn mandarin_tail_preserves_opening_quote_and_internal_comma() {
+        let pieces = ["旧", "“重", "，", "点"].map(String::from);
+        let tokens = [0, 1, 2, 3].map(|id| Token { id, frame: 24 + id, logp: 0.0 });
+        let tail = display_tail(words(&pieces, &tokens, 0.0), crate::model::Units::Char, 1.0, None);
+        assert_eq!(tail[0].w, "“重，");
+        assert_eq!(tail[1].w, "点");
     }
 
     #[test]
