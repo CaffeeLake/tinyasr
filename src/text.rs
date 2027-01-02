@@ -289,11 +289,12 @@ pub fn heard_until(w: &mut W, t: f64) {
 /// How late the transducer writes a word after its sound (s): measured on FLEURS against the speech's own starts and ends.
 const LAG: f64 = 0.32;
 
-/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟) or one of the language's own ends from the model file
-/// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
+/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟, Bengali and Punjabi ।, Burmese ။, Armenian ։, Japanese 。)
+/// or one of the language's own ends from the model file ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
     let w = w.strip_suffix(['"', '»']).unwrap_or(w);
-    w.ends_with(['.', '?', '!', '…', '។', '؟']) || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
+    w.ends_with(['.', '?', '!', '…', '។', '؟', '।', '။', '։', '。'])
+        || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
 }
 
 /// The full stop a sentence gets when the model wrote none (the language's, from the model file).
@@ -525,6 +526,15 @@ mod tests {
         let mut zh = LangInfo::new("zh");
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();
-        assert!(is_end("好的。", &zh) && !is_end("好的。", &ru) && trim_trail("然后，", &zh) == "然后");
+        assert!(is_end("好的。", &zh) && !is_end("好的！", &ru) && trim_trail("然后，", &zh) == "然后");
+    }
+
+    #[test]
+    fn own_full_stops() {
+        // written by the models of these languages, whose files name no "lang.K.ends"
+        for (code, w) in [("bn", "ভালো।"), ("pa", "ਹੈ।"), ("my", "တယ်။"), ("hy", "է։"), ("ja", "です。")] {
+            let lang = LangInfo::new(code);
+            assert!(is_end(w, &lang), "{code}");
+        }
     }
 }
