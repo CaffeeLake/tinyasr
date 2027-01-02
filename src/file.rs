@@ -277,12 +277,19 @@ impl Transcription<'_> {
                 if self.audio_eof {
                     // No more speech can follow, so the trailing silence counts toward progress.
                     self.open0 = n;
-                } else if self.ctx == 0 {
-                    // Discard pure silence behind `open0` so long silent stretches don't grow the buffer, but not its
-                    // last second: the VAD flags speech late, and speech that has just begun would be cut off.
-                    self.open0 = self.open0.max(n.saturating_sub(LEAD));
-                    self.eou_tried_to = 0;
-                    self.drain_old();
+                } else {
+                    // After a full LONG (3 s) stretch of silence, left context from the previous piece is stale:
+                    // clear it so long silent stretches after a cut don't grow the audio buffer unboundedly.
+                    if self.ctx > 0 && n.saturating_sub(self.open0) >= LONG {
+                        self.ctx = 0;
+                    }
+                    if self.ctx == 0 {
+                        // Discard pure silence behind `open0` so long silent stretches don't grow the buffer, but not its
+                        // last second: the VAD flags speech late, and speech that has just begun would be cut off.
+                        self.open0 = self.open0.max(n.saturating_sub(LEAD));
+                        self.eou_tried_to = 0;
+                        self.drain_old();
+                    }
                 }
                 return None;
             };
