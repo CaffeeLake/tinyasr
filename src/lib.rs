@@ -92,7 +92,11 @@ pub fn version() -> u32 {
 /// list of them.
 fn one_lang(codes: &[&str], lang: &str) -> Result<usize, String> {
     let lang = lang.trim();
-    let same = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || (matches!(a, b'-' | b'_') && matches!(b, b'-' | b'_')));
+    // any case (Unicode too: "no-Bokmål" matches "NO-BOKMÅL"), with `_` equal to `-`
+    fn fold(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().flat_map(char::to_lowercase).map(|c| if c == '_' { '-' } else { c })
+    }
+    let same = |a: &str, b: &str| fold(a).eq(fold(b));
     let what = if lang.is_empty() {
         "no language given: "
     } else if lang.contains([',', ';', ' ', '|', '+']) {
@@ -290,6 +294,11 @@ mod tests {
         // tinylid's plain code: the first variant
         assert_eq!(one_lang(&uz, "uz"), Ok(1));
         assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "no"), Ok(1));
+        // any case, also letters outside ASCII (UTF-8)
+        assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "no-bokmål"), Ok(1));
+        assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "NO-BOKMÅL"), Ok(1));
+        assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "NO-NYNORSK"), Ok(2));
+        assert!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "NO-SVENSK").is_err());
         // also when the model has only one
         assert_eq!(one_lang(&["fa"], "fa"), Ok(0));
         assert!(one_lang(&["fa"], "").is_err());
