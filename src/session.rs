@@ -316,15 +316,21 @@ impl<'m> Session<'m> {
         self.m.asr.pnc.as_ref().filter(|p| p.applies_to(self.m.code(self.lang)))
     }
 
-    /// Frozen words go out once (commit); the open region and the live tail on every change.
-    #[cold]
-    fn display(&mut self) {
+    /// The live tail: the stream's words the re-decode did not write.
+    fn tail(&self) -> Vec<W> {
         // stream words after the last word the re-decode wrote (not after the audio it saw: if it wrote nothing for
         // the end, the stream's words stay)
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let mut tw: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0).collect();
         dedup_stream_tail(&mut tw, &self.open, &self.last_frozen);
+        tw
+    }
+
+    /// Frozen words go out once (commit); the open region and the live tail on every change.
+    #[cold]
+    fn display(&mut self) {
+        let tw = self.tail();
         let pnc_live = if self.opt.low_cpu { None } else { self.pnc() };
         let mut open = if pnc_live.is_some() {
             self.out(&self.open, self.open.iter().map(|w| w.w.clone()), self.last_end)
@@ -480,7 +486,13 @@ impl<'m> Session<'m> {
         self.full_dirty = false;
         self.open_greedy = beam < self.opt.beam;
         self.ntok = self.stoks.len();
-        self.commit(false);
+        // no words for 4 s and more than 20 s of audio open (singing, a hum): commit what is on screen and drop the old
+        // audio. Cutting at a pause is not enough here: all the words are at the start, so it drops less than comes in
+        if !final_pass && self.dec_len > CAP && self.open.last().is_some_and(|w| w.te < (self.pos - CTX) as f64 / SR as f64) {
+            self.cut_wordless();
+        } else {
+            self.commit(false);
+        }
     }
 
     /// The first n open words are final; the open region restarts at sample `cut`, with `ctx` samples of left context.
@@ -598,6 +610,28 @@ impl<'m> Session<'m> {
         }
     }
 
+    /// Commit the words on screen and drop their audio. The last 4 s stay, with the words the stream wrote there.
+    fn cut_wordless(&mut self) {
+        let max_cut = self.pos as f64 / SR as f64;
+        let mut cut = (self.pos - CTX) as f64 / SR as f64;
+        let mut stay = 0;
+        for w in self.tail() {
+            if w.t < cut {
+                cut = cut.max((w.te + 0.04).min(max_cut));
+                self.open.push(w);
+            } else {
+                stay += 1;
+            }
+        }
+        // forget the stream's words that are committed here, or they would show twice
+        let k = (0..self.stoks.len()).find(|&k| stay > 0 && words(&self.m.asr.pieces, &self.stoks[k..], 0.0).len() <= stay);
+        self.stoks.drain(..k.unwrap_or(self.stoks.len()));
+        self.ntok = self.stoks.len();
+        self.freeze(self.open.len(), (cut * SR as f64).round() as i64, 0, Some(false), true, false);
+        // the same word said again after the cut is a new one: do not hide it
+        self.last_frozen.iter_mut().for_each(|f| f.0 = f64::NEG_INFINITY);
+    }
+
     /// The sentence is over (end of utterance): freeze the open text, words the re-decode did not give taken from the
     /// stream; a dot is added if the model wrote none.
     fn end_sentence(&mut self) {
@@ -618,6 +652,7 @@ impl<'m> Session<'m> {
         let Some(last) = self.open.last_mut() else {
             // nothing said (a noise the VAD took for speech): done with this audio, as in file mode; left in the open
             // region, it would be decoded again with the next sentence, and the model writes words on it
+            self.ended = true;
             self.open0 = self.pos - FR;
             self.ctx_len = 0;
             self.trim();
@@ -1140,5 +1175,39 @@ mod tests {
             }
             assert!(s.pending.capacity() <= 2 * FR as usize);
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn sound_without_words_is_cut() {
+        use core::f32::consts::TAU;
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/models"));
+        let Ok(m) = Models::load_file(dir.join("en-ru-uk.tzf"), dir.join("silero_vad.onnx")) else { return };
+        let mut s = Session::new(&m, "ru", Options { low_cpu: true, clock: Some(alloc::boxed::Box::new(|| 0.0)), ..Options::default() }).unwrap();
+        let id = m.asr.pieces.iter().position(|p| p.starts_with('▁') && p.len() > 6).unwrap();
+        let (mut phase, mut words) = (0.0f32, Vec::new());
+        for n in 1..=45 * SR / FR {
+            let x: Vec<f32> = ((n - 1) * FR..n * FR)
+                .map(|i| {
+                    let t = (i % SR) as f32 / SR as f32;
+                    let a = 0.5 - 0.5 * (TAU * 4.0 * t).cos();
+                    phase = (phase + 130.0 / SR as f32 * (1.0 + 0.15 * (TAU * 2.0 * t).sin())) % 1.0;
+                    let u = phase / 130.0;
+                    let v = (TAU * u * (280.0 + 420.0 * a)).sin() + 0.5 * (TAU * u * (2200.0 - 1000.0 * a)).sin();
+                    0.3 * (-250.0 * u).exp() * v * (0.1 + 0.9 * a)
+                })
+                .collect();
+            for e in s.push(&x) {
+                if let Event::Commit(w) = e {
+                    words.extend(w.into_iter().map(|w| norm(&w.text)));
+                }
+            }
+            if n == 19 * SR / FR {
+                s.stoks.push(Token { id: id as u32, frame: 300, logp: 0.0 });
+            }
+            assert!((s.aud.len() as i64) < CAP + 2 * CTX, "{} s kept", s.aud.len() as i64 / SR);
+            assert!(s.vf.last().is_none_or(|v| *v), "not heard as speech");
+        }
+        assert_eq!(words.iter().filter(|w| **w == norm(&m.asr.pieces[id])).count(), 1, "{words:?}");
     }
 }
