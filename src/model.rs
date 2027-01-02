@@ -2672,8 +2672,10 @@ impl Model {
         Some(self.encode_full(&feats, t, lang))
     }
 
-    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
+    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1 (with `ctx`, a beam
+    /// of 2).
     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
+        let beam = search_width(beam, ctx.is_some());
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
@@ -2769,6 +2771,12 @@ fn spelling_vocabs(ids: Vec<u32>, shared: u32, size: u32, lang: usize) -> Vec<Ve
     let start = shared + lang as u32 * size;
     let own: Vec<u32> = ids.iter().copied().filter(|&id| id < shared || id >= start).collect();
     if own.len() == ids.len() { vec![ids] } else { vec![own, ids] }
+}
+
+/// The beam width to search with: 1 is greedy, which keeps one hypothesis, so a context phrase can't win over it. With
+/// phrases the narrowest beam runs instead.
+fn search_width(beam: usize, phrases: bool) -> usize {
+    if phrases { beam.max(2) } else { beam }
 }
 
 /// Whether a beam search wrote less than half the tokens greedy did.
@@ -3004,6 +3012,12 @@ mod tests {
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    }
+
+    #[test]
+    fn phrases_need_a_beam() {
+        assert_eq!([0, 1, 2, 4].map(|b| search_width(b, true)), [2, 2, 2, 4]);
+        assert_eq!([0, 1, 2, 4].map(|b| search_width(b, false)), [0, 1, 2, 4]);
     }
 
     #[test]
@@ -3419,5 +3433,65 @@ mod tests {
             (n, sum + d)
         });
         assert_eq!(sum + cg.finalize(s), 3.0, "English loanword should fall back to all allowed tokens");
+    }
+
+    #[test]
+    fn beam_one_runs_context_biasing() {
+        let (vocab, d) = (4usize, 4usize);
+        let eye = |scale: f32| -> Vec<f32> {
+            let mut w = vec![0.0; vocab * d];
+            for i in 0..vocab {
+                w[i * d + i] = scale;
+            }
+            w
+        };
+        let pieces: Vec<String> = ["<blk>", "▁a", "▁b", "c"].into_iter().map(String::from).collect();
+        let langs = vec![LangInfo::new("en")];
+        let jw = Err(eye(4.0));
+        let jb = vec![0.0; vocab];
+        let out = JoinerOut::build(1, vocab, d, vocab, 0, true, &langs, &pieces, &jw, &jb).unwrap();
+        let mut dec_emb = vec![0.0; vocab * d];
+        // After emitting 1 or 2, suppress 1/2 so greedy moves on; after 3, suppress 3.
+        dec_emb[1 * d + 1] = 1.0;
+        dec_emb[1 * d + 2] = 1.0;
+        dec_emb[2 * d + 1] = 1.0;
+        dec_emb[2 * d + 2] = 1.0;
+        dec_emb[3 * d + 3] = 1.0;
+        let m = Model {
+            head: None,
+            pnc: None,
+            embed: None,
+            stacks: Vec::new(),
+            out_down: Vec::new(),
+            zap: None,
+            lang_vec: Vec::new(),
+            lang_dec: Vec::new(),
+            dec_emb: Emb::F32(dec_emb, d),
+            dec_conv: eye(1.0),
+            dec_conv2: None,
+            dec_dim: d,
+            context: 1,
+            joiner: Joiner {
+                enc: Linear { w: Weight::F32(Packed::from_rows(&eye(1.0), d, d)), b: None },
+                dec: Linear { w: Weight::F32(Packed::from_rows(&eye(-2.0), d, d)), b: None },
+                out,
+            },
+            lstm: None,
+            dur: None,
+            pos_dim: 0,
+            left: 0,
+            chunk: 0,
+            pieces,
+            blocks: (vocab as u32, 0),
+            langs,
+            vad_on: 0.5,
+            vad_off: 0.35,
+        };
+        // Frame 0 prefers token 1 over token 2; frame 1 prefers token 3.
+        let enc = [0.0f32, 0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.8];
+        let ids = |toks: Vec<Token>| toks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(m.search(&enc, 2, 0, 1, true, None)), vec![1, 3]);
+        let cg = crate::context::ContextGraph::from_token_seqs(&[vec![2, 3]], vocab, 1.5);
+        assert_eq!(ids(m.search(&enc, 2, 0, 1, true, Some(&cg))), vec![2, 3]);
     }
 }

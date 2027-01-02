@@ -76,7 +76,7 @@ pub struct Session<'m> {
     heard: usize, // frames of speech the last re-decode that wrote words had
     full_at: i64,
     full_dirty: bool,
-    open_greedy: bool, // true when `open` came from a low_cpu greedy pass (beam < opt.beam)
+    open_greedy: bool, // true when `open` came from a low_cpu pass (beam < opt.beam or skipped ctx_graph)
     quiet: i64,
     vbuf: Vec<f32>,
     vst: VadState,
@@ -407,9 +407,11 @@ impl<'m> Session<'m> {
         }
         let t0 = self.now();
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
-        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
-        let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
+        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1) without context biasing (it needs a beam),
+        // while sentence-end / finish use opt.beam
+        let (beam, use_ctx) = redecode_mode(self.opt.low_cpu, final_pass, self.opt.beam, self.ctx_graph.is_some());
+        let ctx = if use_ctx { self.ctx_graph.as_ref() } else { None };
+        let tk = self.m.asr.full(&x, self.lang, beam, true, ctx);
         let secs = match (t0, self.now()) {
             (Some(a), Some(b)) => b - a,
             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
@@ -486,7 +488,7 @@ impl<'m> Session<'m> {
         self.open = open;
         self.full_at = b * FR;
         self.full_dirty = false;
-        self.open_greedy = beam < self.opt.beam;
+        self.open_greedy = open_needs_final(beam, self.opt.beam, ctx.is_some(), self.ctx_graph.is_some());
         self.ntok = self.stoks.len();
         // no words for 4 s and more than 20 s of audio open (singing, a hum): commit what is on screen and drop the old
         // audio. Cutting at a pause is not enough here: all the words are at the start, so it drops less than comes in
@@ -828,6 +830,19 @@ impl<'m> Session<'m> {
     }
 }
 
+/// Beam width and whether context biasing applies on a `redecode` pass: in `low_cpu` mode, mid-sentence
+/// refreshes stay greedy (beam 1) without context biasing (it needs a beam), while final passes use `opt.beam` and
+/// context.
+fn redecode_mode(low_cpu: bool, final_pass: bool, opt_beam: usize, has_ctx: bool) -> (usize, bool) {
+    if low_cpu && !final_pass { (1, false) } else { (opt_beam, has_ctx) }
+}
+
+/// Whether `open` came from a cheaper pass than `final_pass` would (narrower beam or skipped context biasing),
+/// so `end_sentence` must run a final pass before committing.
+fn open_needs_final(beam: usize, opt_beam: usize, used_ctx: bool, has_ctx: bool) -> bool {
+    beam < opt_beam || (!used_ctx && has_ctx)
+}
+
 /// Whether `frame` should trigger a live re-decode. Once the open region reaches `CAP`, stop waiting for an
 /// unbounded adaptive `gap` after `CAP / 4` of new audio so a slow device keeps committing instead of growing memory.
 fn should_redecode(
@@ -1074,6 +1089,35 @@ mod tests {
         // Still respects dirty and onset guards.
         assert!(!should_redecode(false, false, CAP, CAP / 4, huge_gap, 0, REFRESH));
         assert!(!should_redecode(true, true, CAP, CAP / 4, huge_gap, 0, REFRESH));
+    }
+
+    #[test]
+    fn low_cpu_beam_one_with_context_still_triggers_final_pass() {
+        // low_cpu mid-sentence refresh skips context biasing even when beam == 1, so open_greedy must stay true
+        // to force the final biased pass at sentence end.
+        let (beam, used_ctx) = redecode_mode(true, false, 1, true);
+        assert_eq!((beam, used_ctx), (1, false));
+        assert!(open_needs_final(beam, 1, used_ctx, true));
+
+        // Once the final pass runs, it applies context biasing and clears open_greedy.
+        let (beam, used_ctx) = redecode_mode(true, true, 1, true);
+        assert_eq!((beam, used_ctx), (1, true));
+        assert!(!open_needs_final(beam, 1, used_ctx, true));
+
+        // Without context biasing and beam == 1, mid-sentence greedy already matches the final pass.
+        let (beam, used_ctx) = redecode_mode(true, false, 1, false);
+        assert_eq!((beam, used_ctx), (1, false));
+        assert!(!open_needs_final(beam, 1, used_ctx, false));
+
+        // With low_cpu and beam == 4 (no context), mid-sentence greedy still triggers the final beam pass.
+        let (beam, used_ctx) = redecode_mode(true, false, 4, false);
+        assert_eq!((beam, used_ctx), (1, false));
+        assert!(open_needs_final(beam, 4, used_ctx, false));
+
+        // Without low_cpu, mid-sentence passes already use opt.beam and context.
+        let (beam, used_ctx) = redecode_mode(false, false, 1, true);
+        assert_eq!((beam, used_ctx), (1, true));
+        assert!(!open_needs_final(beam, 1, used_ctx, true));
     }
 
     fn sample_word(w: &str, t: f64) -> W {
