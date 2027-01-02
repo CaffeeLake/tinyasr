@@ -7,7 +7,7 @@
 //! 3. Compiles the top phrases into a compact Aho-Corasick automaton over BPE token IDs with exact partial-match
 //!    refund on failure fallback (Icefall / Sherpa-ONNX ContextGraph semantics).
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -15,6 +15,12 @@ use alloc::vec::Vec;
 /// Partial matches are 100% refunded on failure fallback; 1.3 sits in the sweet spot for beam=4
 /// (strong enough to rescue rare / cross-script words without crowding out true paths).
 pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
+
+/// Maximum per-BPE-token bias score accepted (prevents `pending` overflow to `+inf` / `NaN` refunds).
+const MAX_CONTEXT_SCORE: f32 = 20.0;
+
+/// Maximum bytes scanned per raw text source in [`extract_phrases`].
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of extracted phrases kept in a context graph.
 const MAX_PHRASES: usize = 32;
@@ -50,7 +56,7 @@ impl ContextGraph {
     /// Build a context graph from explicit phrases using `pieces` and `allowed_ids`.
     /// Returns `None` if none of the phrases encode into >= 2 valid tokens.
     pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
-        let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
+        let score = if score > 0.0 && score.is_finite() { score.min(MAX_CONTEXT_SCORE) } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
@@ -326,23 +332,28 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
         return Vec::new();
     }
     let bpe = BpeEncoder::new(pieces, allowed_ids);
-    let mut best: Vec<(String, String, f32)> = Vec::new(); // (lower_key, display_form, score)
+    let mut best: BTreeMap<String, (String, f32)> = BTreeMap::new(); // lower_key -> (display_form, score)
 
-    let mut add_cand = |key: String, display: String, score: f32| {
-        if let Some(entry) = best.iter_mut().find(|e| e.0 == key) {
-            if score > entry.2 {
-                entry.1 = display;
-                entry.2 = score;
+    let mut add_cand = |key: String, display: String, score: f32| match best.get_mut(&key) {
+        Some(entry) => {
+            if score > entry.1 {
+                *entry = (display, score);
             }
-        } else {
-            best.push((key, display, score));
+        }
+        None => {
+            best.insert(key, (display, score));
         }
     };
 
     for &(text, src_weight) in sources {
-        if text.is_empty() || src_weight <= 0.0 {
+        if text.is_empty() || src_weight <= 0.0 || !src_weight.is_finite() {
             continue;
         }
+        let mut cap = text.len().min(MAX_SOURCE_BYTES);
+        while cap > 0 && !text.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        let text = &text[..cap];
         let is_title = src_weight >= 1.8;
         let mut prev_sent_end = true;
         let mut prev_title_word: Option<(String, usize)> = None;
@@ -409,9 +420,10 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
         }
     }
 
-    best.sort_by(|a, b| b.2.total_cmp(&a.2));
-    best.truncate(max_phrases);
-    best.into_iter().map(|(_, display, _)| display).collect()
+    let mut ranked: Vec<(String, f32)> = best.into_values().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(max_phrases);
+    ranked.into_iter().map(|(display, _)| display).collect()
 }
 
 fn clean_token(raw: &str) -> &str {
@@ -597,5 +609,24 @@ mod tests {
         let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
         let bpe = BpeEncoder::new(&pieces, &allowed);
         assert_eq!(bpe.encode_word("Aviasales"), Some(vec![2, 3]));
+    }
+
+    #[test]
+    fn huge_score_never_produces_nan_refund() {
+        let pieces: Vec<String> = vec!["<blk>", "▁fo", "o", "b", "ar"].into_iter().map(String::from).collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &["foobar"], f32::MAX).unwrap();
+        let (s1, d1) = cg.step(0, 1);
+        let (s2, d2) = cg.step(s1, 2);
+        let (_, d3) = cg.step(s2, 4); // mismatch triggers partial refund
+        assert!(d1.is_finite() && d2.is_finite() && d3.is_finite(), "non-finite delta: {d1} {d2} {d3}");
+    }
+
+    #[test]
+    fn extract_phrases_dedups_keeping_highest_score() {
+        let pieces: Vec<String> = vec!["<blk>", "▁fo", "o", "b", "ar"].into_iter().map(String::from).collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let out = extract_phrases(&pieces, &allowed, &[("foobar", 1.0), ("FooBar", 2.0), ("foobar", 1.5)], 8);
+        assert_eq!(out, vec!["FooBar"]);
     }
 }
