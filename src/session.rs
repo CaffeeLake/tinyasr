@@ -16,7 +16,7 @@ use crate::model::Token;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
-use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, since, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, since, spans, split_word, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word};
 
@@ -598,10 +598,26 @@ impl<'m> Session<'m> {
             return;
         }
         // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
-        if self.dec_len > CAP && ws.len() > 1 {
-            if let Some(j) = longest_pause(ws) {
-                let cut = at(j);
-                self.freeze(j + 1, cut, CTX, Some(false), true, false);
+        // (or between timed units inside an unspaced word when no inter-word pause exists)
+        if self.dec_len > CAP {
+            if ws.len() > 1 {
+                if let Some(j) = longest_pause(ws) {
+                    let cut = at(j);
+                    self.freeze(j + 1, cut, CTX, Some(false), true, false);
+                    return;
+                }
+            }
+            let mode = self.m.asr.langs[self.lang].units;
+            if !ws.is_empty() && mode != crate::model::Units::Word {
+                let heard = self.full_at as f64 / SR as f64;
+                if let Some((k, split_byte, cut)) = unit_pause_cut(ws, mode, self.open0, heard) {
+                    if let Some((head, tail)) = split_word(&self.open[k], split_byte) {
+                        self.open[k] = head;
+                        self.open.insert(k + 1, tail);
+                        self.freeze(k + 1, cut, CTX, Some(false), true, false);
+                        return;
+                    }
+                }
             }
         }
         // a region past the bound that the model wrote no words on is dropped, as end_sentence drops a noise the VAD
@@ -952,6 +968,49 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     best
 }
 
+/// Best mid-word unit boundary to cut at when `dec_len > CAP` and no inter-word pause exists
+/// (unspaced languages like Chinese or Khmer where an entire utterance can be one `W`).
+/// Returns `(word_idx, split_byte, cut_sample)` for the widest gap spanning distinct token frames
+/// (`fb > fa`, never splitting inside a single token) whose cut strictly advances past `open0`.
+/// Prefers gaps with at least `SURE` seconds of audio heard after them, falling back to any valid
+/// gap so rapid continuous speech never stalls past `CAP`.
+fn unit_pause_cut(ws: &[W], mode: crate::model::Units, open0: i64, heard: f64) -> Option<(usize, usize, i64)> {
+    if mode == crate::model::Units::Word {
+        return None;
+    }
+    let frame = |t: f64| (t * SR as f64 / FR as f64).round() as i64;
+    let mut best_sure: Option<(i64, usize, usize, i64)> = None;
+    let mut best_any: Option<(i64, usize, usize, i64)> = None;
+    for (k, w) in ws.iter().enumerate() {
+        let us = units(vec![w.clone()], mode);
+        if us.len() < 2 {
+            continue;
+        }
+        let mut byte_off = 0usize;
+        for j in 0..us.len() - 1 {
+            byte_off += us[j].w.len();
+            let (a, b) = (&us[j], &us[j + 1]);
+            let (fa, fb) = (frame(a.te), frame(b.t));
+            let gap = fb - fa;
+            if gap <= 0 {
+                continue;
+            }
+            let cut = ((fa + fb + 1) / 2) * FR;
+            if cut <= open0 {
+                continue;
+            }
+            let cand = (gap, k, byte_off, cut);
+            if heard - a.te >= SURE && best_sure.is_none_or(|p| gap > p.0) {
+                best_sure = Some(cand);
+            }
+            if best_any.is_none_or(|p| gap > p.0) {
+                best_any = Some(cand);
+            }
+        }
+    }
+    best_sure.or(best_any).map(|(_, k, off, cut)| (k, off, cut))
+}
+
 /// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (not "..."). Not Khmer: its chat
 /// style has no mark at the end of a message (and no "...").
 pub(crate) fn open_end(w: &str, lang: &crate::model::LangInfo) -> bool {
@@ -1238,6 +1297,121 @@ mod tests {
         let tail = display_tail(words(&pieces, &tokens, 0.0), crate::model::Units::Char, 1.0, None);
         assert_eq!(tail[0].w, "“重，");
         assert_eq!(tail[1].w, "点");
+    }
+
+    #[test]
+    fn cap_unit_cut_splits_char_word_and_preserves_word_level_open() {
+        let pieces = ["今天", "，", "ASR", "2", "版", "。"].map(String::from);
+        let tokens = [0, 1, 2, 3, 4, 5].map(|id| Token { id, frame: [220, 230, 280, 290, 300, 301][id as usize], logp: 0.0 });
+        let ws = words(&pieces, &tokens, 0.0);
+        assert_eq!(ws.len(), 1);
+        assert_eq!(longest_pause(&ws), None);
+        // Units::Word is completely untouched.
+        assert_eq!(unit_pause_cut(&ws, crate::model::Units::Word, 0, (CAP + FR) as f64 / SR as f64), None);
+        // Units::Char picks the widest inter-token pause (frame 230 -> 280, midpoint 255).
+        let (k, split_byte, cut) = unit_pause_cut(&ws, crate::model::Units::Char, 0, (CAP + FR) as f64 / SR as f64).unwrap();
+        assert_eq!((k, split_byte, cut), (0, "今天，".len(), 255 * FR));
+        let (head, tail) = split_word(&ws[0], split_byte).unwrap();
+        assert_eq!((head.w.as_str(), head.join), ("今天，", false));
+        assert_eq!((tail.w.as_str(), tail.join), ("ASR2版。", true));
+        // Remaining open is 1 word-level W; next pass via since() also yields 1 word-level W (no open.len() < prev.len()).
+        let o0 = cut as f64 / SR as f64 - 0.02;
+        let next_open = since(ws, o0);
+        assert_eq!(next_open.len(), 1);
+        assert_eq!((next_open[0].w.as_str(), next_open[0].join), ("ASR2版。", true));
+    }
+
+    #[test]
+    fn cap_unit_cut_keeps_khmer_syllables_and_shared_tokens_intact() {
+        let pieces = ["កា", "ខា", "គា"].map(String::from);
+        let tokens = [0, 1, 2].map(|id| Token { id, frame: if id < 2 { 200 } else { 250 }, logp: 0.0 });
+        let ws = words(&pieces, &tokens, 0.0);
+        let (k, split_byte, cut) = unit_pause_cut(&ws, crate::model::Units::Khmer, 0, (CAP + FR) as f64 / SR as f64).unwrap();
+        assert_eq!((k, split_byte, cut), (0, "កាខា".len(), 225 * FR));
+        let (head, tail) = split_word(&ws[0], split_byte).unwrap();
+        assert_eq!((head.w.as_str(), tail.w.as_str(), tail.join), ("កាខា", "គា", true));
+        // All units on the same frame: never splits inside a shared frame/token.
+        let same = words(&pieces[..2], &tokens[..2], 0.0);
+        assert_eq!(unit_pause_cut(&same, crate::model::Units::Khmer, 0, (CAP + FR) as f64 / SR as f64), None);
+        // Khmer combining mark + coeng cluster is preserved across cut via since().
+        let km_pieces = ["កា", "្", "រ", "គា"].map(String::from);
+        let km_tokens = [0, 1, 2, 3].map(|id| Token { id, frame: [200, 210, 220, 260][id as usize], logp: 0.0 });
+        let km_ws = words(&km_pieces, &km_tokens, 0.0);
+        let (_, sb, c) = unit_pause_cut(&km_ws, crate::model::Units::Khmer, 0, (CAP + FR) as f64 / SR as f64).unwrap();
+        assert_eq!((sb, c), ("កា្រ".len(), 240 * FR));
+        let km_next = since(km_ws, c as f64 / SR as f64 - 0.02);
+        assert_eq!(km_next.len(), 1);
+        assert_eq!(km_next[0].w, "គា");
+    }
+
+    #[test]
+    fn cap_unit_cut_prefers_sure_gap_falls_back_on_short_pauses_and_advances_open0() {
+        let pieces = ["甲", "乙", "丙", "丁"].map(String::from);
+        // Gap 0->1 is 5 frames (0.20 s < PAUSE) well before SURE; gap 2->3 is 20 frames inside trailing SURE.
+        let tokens = [0, 1, 2, 3].map(|id| Token { id, frame: [100, 105, 480, 500][id as usize], logp: 0.0 });
+        let ws = words(&pieces, &tokens, 0.0);
+        let heard = 505.0 * 0.04; // 20.20 s -> SURE cutoff at 18.70 s (frame 467.5)
+        // Prefers the confirmed (heard - a.te >= SURE) gap 1->2 (frame 105 -> 480, midpoint 293).
+        let (_, split_byte, cut) = unit_pause_cut(&ws, crate::model::Units::Char, 0, heard).unwrap();
+        assert_eq!((split_byte, cut), ("甲乙".len(), 293 * FR));
+        // If all gaps are shorter than PAUSE (e.g. 2 frames) and inside SURE, still falls back so CAP never stalls.
+        let rapid = [0, 1].map(|id| Token { id, frame: [490, 492][id as usize], logp: 0.0 });
+        let ws_rapid = words(&pieces[..2], &rapid, 0.0);
+        let (_, sb, c) = unit_pause_cut(&ws_rapid, crate::model::Units::Char, 0, heard).unwrap();
+        assert_eq!((sb, c), ("甲".len(), 491 * FR));
+        // Even a 1-frame gap separates head and tail cleanly across o0 = cut/SR - 0.02.
+        let tight = [0, 1].map(|id| Token { id, frame: [490, 491][id as usize], logp: 0.0 });
+        let ws_tight = words(&pieces[..2], &tight, 0.0);
+        let (_, sb1, c1) = unit_pause_cut(&ws_tight, crate::model::Units::Char, 0, heard).unwrap();
+        assert_eq!((sb1, c1), ("甲".len(), 491 * FR));
+        let tight_next = since(ws_tight, c1 as f64 / SR as f64 - 0.02);
+        assert_eq!(tight_next.len(), 1);
+        assert_eq!(tight_next[0].w, "乙");
+        // Never returns a cut <= open0.
+        assert_eq!(unit_pause_cut(&ws_rapid, crate::model::Units::Char, 491 * FR, heard), None);
+        // Subsequent sentence cut still uses keep_open_word normally (no sticky unit_cut flag).
+        let frozen = vec![(5.0, norm("sentence."))];
+        assert!(keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen, None));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn commit_past_cap_cuts_single_mandarin_word_and_leaves_word_mode_untouched() {
+        let dir = std::env::var_os("TINYASR_TEST_MODELS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models")));
+        let pieces = ["今天", "，", "ASR", "2", "版", "。"].map(String::from);
+        let tokens = [0, 1, 2, 3, 4, 5].map(|id| Token { id, frame: [220, 230, 280, 290, 300, 301][id as usize], logp: 0.0 });
+        let ws = words(&pieces, &tokens, 0.0);
+        if let Ok(m) = Models::load_file(dir.join("zh.tzf"), dir.join("silero_vad.onnx")) {
+            let mut s = Session::new(&m, "zh-Hans", Options { beam: 1, ..Options::default() }).unwrap();
+            s.dec_len = CAP + FR;
+            s.full_at = CAP + FR;
+            s.open = ws.clone();
+            s.commit(false);
+            assert_eq!(s.open0, 255 * FR);
+            assert_eq!(s.ctx_len, CTX);
+            assert_eq!(s.open.len(), 1);
+            assert_eq!((s.open[0].w.as_str(), s.open[0].join), ("ASR2版。", true));
+            let committed: Vec<String> = s
+                .ev
+                .iter()
+                .flat_map(|e| match e {
+                    Event::Commit(ws) => ws.iter().map(|w| w.text.clone()).collect(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert_eq!(committed, ["今", "天，"]);
+        }
+        if let Ok(m) = Models::load_file(dir.join("en.tzf"), dir.join("silero_vad.onnx")) {
+            let mut s = Session::new(&m, "en", Options { beam: 1, ..Options::default() }).unwrap();
+            s.dec_len = CAP + FR;
+            s.full_at = CAP + FR;
+            s.open = ws;
+            s.commit(false);
+            assert_eq!(s.open0, 0);
+            assert!(s.ev.is_empty());
+        }
     }
 
     #[test]

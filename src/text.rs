@@ -69,16 +69,53 @@ pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
         if w.t >= t0 {
             return Some(w);
         }
+        let opening = |c: char| matches!(c, '«' | '“' | '「' | '『' | '《' | '(' | '（' | '"');
         let &(b, t) = w.ts.iter().find(|&&(b, t)| {
-            let (p, c) = (w.w[..b].chars().next_back(), w.w[b..].chars().next());
+            let (p, c) = (w.w[..b].chars().next_back(), w.w[b..].chars().find(|&c| !opening(c)));
+            let after_unspaced = p.is_some_and(|p| {
+                unspaced(p) || (!p.is_alphanumeric() && w.w[..b].chars().rev().find(|c| c.is_alphanumeric()).is_some_and(unspaced))
+            });
             t >= t0
-                && c.is_some_and(|c| c.is_alphanumeric() && !sign(c) && (unspaced(c) || p.is_some_and(unspaced)))
+                && c.is_some_and(|c| c.is_alphanumeric() && !sign(c) && (unspaced(c) || after_unspaced))
                 && p != Some('\u{17D2}') // a Khmer subscript follows
         })?;
         let ts = w.ts.iter().filter(|x| x.0 >= b).map(|x| (x.0 - b, x.1)).collect();
         Some(W { w: w.w[b..].into(), t, ts, join: true, ..w })
     };
     ws.into_iter().filter_map(cut).collect()
+}
+
+/// Split a word at `split_byte` (a strict interior token boundary present in `w.ts`) into `(head, tail)`.
+/// Both halves remain word-level `W`s with full token timestamp tables; `tail.join` is `true` so no space is inserted
+/// between the committed prefix and the remaining suffix.
+pub(crate) fn split_word(w: &W, split_byte: usize) -> Option<(W, W)> {
+    if split_byte == 0 || split_byte >= w.w.len() || !w.w.is_char_boundary(split_byte) {
+        return None;
+    }
+    let idx = w.ts.iter().rposition(|&(o, _)| o == split_byte)?;
+    let head_ts: Vec<(usize, f64)> = w.ts[..idx].iter().copied().filter(|&(o, _)| o < split_byte).collect();
+    if head_ts.is_empty() {
+        return None;
+    }
+    let tail_ts: Vec<(usize, f64)> = w.ts[idx..].iter().filter_map(|&(o, t)| o.checked_sub(split_byte).map(|o| (o, t))).collect();
+    let head_w = &w.w[..split_byte];
+    let tail_w = &w.w[split_byte..];
+    let last_alnum_t = |s: &str, ts: &[(usize, f64)], fallback: f64| {
+        ts.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, &(o, t))| {
+                let end = ts.get(i + 1).map_or(s.len(), |&(next_o, _)| next_o);
+                s.get(o..end)?.chars().any(char::is_alphanumeric).then_some(t)
+            })
+            .unwrap_or(fallback)
+    };
+    let (head_t, head_te) = (head_ts[0].1, head_ts.last()?.1);
+    let (tail_t, tail_te) = (tail_ts[0].1, tail_ts.last()?.1);
+    Some((
+        W { w: head_w.into(), t: head_t, te: head_te, tw: last_alnum_t(head_w, &head_ts, head_t), lp: w.lp, ts: head_ts, join: w.join },
+        W { w: tail_w.into(), t: tail_t, te: tail_te, tw: last_alnum_t(tail_w, &tail_ts, tail_t), lp: w.lp, ts: tail_ts, join: true },
+    ))
 }
 
 /// Timed units inside words, as the model file says for the language ([`Units`]): whole words; one per character
@@ -402,6 +439,48 @@ mod tests {
         // the kept tokens still time the units
         let u = units(since(alloc::vec![w(["我", "哋", "去"])], 1.5), Units::Char);
         assert_eq!(u.iter().map(|w| (w.w.as_str(), w.t)).collect::<Vec<_>>(), [("哋", 1.6), ("去", 2.0)]);
+    }
+
+    #[test]
+    fn since_keeps_latin_and_opening_quote_after_unspaced_and_guards_coeng() {
+        let mk = |parts: &[(&str, f64)]| {
+            let mut w = String::new();
+            let mut ts = Vec::new();
+            for &(p, t) in parts {
+                ts.push((w.len(), t));
+                w.push_str(p);
+            }
+            let (t, te) = (parts[0].1, parts.last().unwrap().1);
+            W { w, t, te, tw: te, ts, ..W::default() }
+        };
+        // Latin/digit run after Chinese punctuation stays intact; mid-Latin token is not split.
+        let zh = mk(&[("今天", 8.8), ("，", 9.2), ("ASR", 11.2), ("2", 11.6), ("版", 12.0), ("。", 12.04)]);
+        let cut = since(alloc::vec![zh.clone()], 10.18).pop().unwrap();
+        assert_eq!((cut.w.as_str(), cut.t, cut.join), ("ASR2版。", 11.2, true));
+        let mid_latin = since(alloc::vec![zh], 11.4).pop().unwrap();
+        assert_eq!(mid_latin.w, "版。");
+        // Opening quote on next unspaced unit is preserved across cut.
+        let quoted = mk(&[("今天", 8.8), ("，", 9.2), ("“重", 11.2), ("点”", 11.6)]);
+        let qcut = since(alloc::vec![quoted], 10.18).pop().unwrap();
+        assert_eq!((qcut.w.as_str(), qcut.t, qcut.join), ("“重点”", 11.2, true));
+        // Spaced-script words with punctuation are still dropped whole.
+        let en = mk(&[("well", 1.0), ("-", 1.2), ("known", 2.0)]);
+        assert!(since(alloc::vec![en], 1.5).is_empty());
+        // Khmer combining vowel sign + coeng subscript are never split mid-cluster.
+        let km = mk(&[("ក", 1.0), ("ា", 1.1), ("្", 1.4), ("រ", 1.6), ("គា", 2.0)]);
+        let km_cut = since(alloc::vec![km], 1.5).pop().unwrap();
+        assert_eq!((km_cut.w.as_str(), km_cut.t), ("គា", 2.0));
+        // Khmer vowel sign before Latin run still allows cutting at the Latin run.
+        let km_lat = mk(&[("ក", 1.0), ("ា", 1.1), ("ABC", 2.0)]);
+        let km_lat_cut = since(alloc::vec![km_lat], 1.5).pop().unwrap();
+        assert_eq!((km_lat_cut.w.as_str(), km_lat_cut.t), ("ABC", 2.0));
+        // split_word preserves unit boundaries and rejects non-token / edge offsets.
+        let (head, tail) = split_word(&mk(&[("今天", 8.8), ("，", 9.2), ("ASR", 11.2), ("2", 11.6)]), "今天，".len()).unwrap();
+        assert_eq!((head.w.as_str(), head.t, head.te, head.tw, head.join), ("今天，", 8.8, 9.2, 8.8, false));
+        assert_eq!((tail.w.as_str(), tail.t, tail.te, tail.tw, tail.join), ("ASR2", 11.2, 11.6, 11.6, true));
+        assert!(split_word(&head, 3).is_none()); // inside 2-char token "今天"
+        assert!(split_word(&head, 0).is_none());
+        assert!(split_word(&head, head.w.len()).is_none());
     }
 
     #[test]
