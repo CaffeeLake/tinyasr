@@ -439,15 +439,7 @@ impl<'m> Session<'m> {
         let prev = core::mem::take(&mut self.open);
         // the left context's own words are dropped
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
-        let prev_first = prev.first();
-        let mut open = Vec::new();
-        for w in all {
-            if keep_open_word(&w, o0, &self.last_frozen, prev_first) {
-                open.push(w);
-            } else {
-                open.extend(since(vec![w], o0));
-            }
-        }
+        let mut open = without_context(all, o0, &self.last_frozen, prev.first());
         // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
         // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
         // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
@@ -572,8 +564,7 @@ impl<'m> Session<'m> {
             self.committed.push(words.clone());
         }
         self.ev.push(Event::Commit(words));
-        let start = n.saturating_sub(3);
-        self.last_frozen = self.open[start..n].iter().map(|w| (w.te, norm(&w.w))).collect();
+        self.last_frozen = frozen_tail(&self.open[..n]);
         let b = (cut as f64 / FR as f64).round() as i64 * FR;
         self.open.drain(..n);
         self.open0 = b;
@@ -998,6 +989,24 @@ fn dedup_stream_tail(tw: &mut Vec<W>, open: &[W], last_frozen: &[(f64, String)])
     }
 }
 
+/// The last few words frozen, for [`without_context`].
+pub(crate) fn frozen_tail(ws: &[W]) -> Vec<(f64, String)> {
+    ws[ws.len().saturating_sub(3)..].iter().map(|w| (w.te, norm(&w.w))).collect()
+}
+
+/// The words of a re-decode without those of its left context, which ends at `cut` (s).
+pub(crate) fn without_context(all: Vec<W>, cut: f64, last_frozen: &[(f64, String)], prev_first: Option<&W>) -> Vec<W> {
+    let mut open = Vec::new();
+    for w in all {
+        if keep_open_word(&w, cut, last_frozen, prev_first) {
+            open.push(w);
+        } else {
+            open.extend(since(vec![w], cut));
+        }
+    }
+    open
+}
+
 fn keep_open_word(w: &W, cut: f64, last_frozen: &[(f64, String)], prev_first: Option<&W>) -> bool {
     if w.t >= cut {
         return true;
@@ -1150,6 +1159,17 @@ mod tests {
         assert!(keep_open_word(&sample_word("Am", 4.95), 5.10, &frozen, Some(&sample_word("Am", 5.12))));
         assert!(keep_open_word(&sample_word("next", 5.10), 5.10, &frozen, None));
         assert!(!keep_open_word(&sample_word("old", 4.80), 5.10, &frozen, None));
+    }
+
+    /// The left context's words go, the first new one stays although it is timed just before the cut.
+    #[test]
+    fn context_words_go_first_word_stays() {
+        let all = || [("nicht", 4.2), ("ausprobiert.", 4.9), ("Und", 5.05), ("mit", 5.3)].map(|(w, t)| sample_word(w, t)).into();
+        let text = |frozen: &[W], prev: Option<&W>| {
+            without_context(all(), 5.1, &frozen_tail(frozen), prev).into_iter().map(|w| w.w).collect::<Vec<_>>()
+        };
+        assert_eq!(text(&[sample_word("nicht", 4.2), sample_word("ausprobiert.", 4.9)], None), ["Und", "mit"]);
+        assert_eq!(text(&[sample_word("ausprobiert.", 4.9), sample_word("und", 5.0)], None), ["mit"]);
     }
 
     #[test]
