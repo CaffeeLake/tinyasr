@@ -49,10 +49,13 @@ tinyasr_models *tinyasr_load(const uint8_t *asr, size_t asr_len, const uint8_t *
  * raw file buffer is never held in RAM alongside the packed model. */
 tinyasr_models *tinyasr_load_file(const char *asr_path, const char *vad_path, char *err, size_t err_len);
 /* Optional paragraph / line-break model (.tpar, uncompressed, copied). Call after tinyasr_load while no session or
- * file is running; NULL disables paragraphing. When loaded, both live sessions and file transcriptions insert "\n" or
- * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
+ * file is open (returns 0 if any session/file is still alive); NULL disables paragraphing. When loaded, both live
+ * sessions and file transcriptions insert "\n" or "\n\n" words (with join=true) at line and paragraph boundaries.
+ * Returns 1 on success, 0 on failure (reason in err). */
 int tinyasr_set_para(tinyasr_models *m, const uint8_t *para, size_t para_len, char *err, size_t err_len);
 int tinyasr_set_para_file(tinyasr_models *m, const char *para_path, char *err, size_t err_len);
+/* Release the caller's handle to m. Prefer freeing sessions and files first; any still-live session/file keeps the
+ * underlying weights alive until it is freed, but tinyasr_lang() pointers remain valid only until tinyasr_free(m). */
 void tinyasr_free(tinyasr_models *m);
 uint32_t tinyasr_chunk_ms(const tinyasr_models *m); /* 0 for NULL */
 /* The model's languages: codes its file names ("en", "uz-Cyrl", ...), in its order; the library knows none of its

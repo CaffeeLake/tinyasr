@@ -156,7 +156,7 @@ pub struct Models {
     vad: Vad,
     pub(crate) para: Option<tinypar::TinyPar>,
     #[cfg(feature = "std")]
-    exec: Option<alloc::sync::Arc<par::Exec>>,
+    exec: std::sync::RwLock<Option<alloc::sync::Arc<par::Exec>>>,
 }
 
 impl Models {
@@ -166,7 +166,7 @@ impl Models {
             vad: Vad::from_onnx(f.vad)?,
             para: None,
             #[cfg(feature = "std")]
-            exec: None,
+            exec: std::sync::RwLock::new(None),
         })
     }
 
@@ -179,7 +179,7 @@ impl Models {
             asr: crate::model::Model::from_file(asr.as_ref())?,
             vad: Vad::from_onnx(&vad_bytes)?,
             para: None,
-            exec: None,
+            exec: std::sync::RwLock::new(None),
         })
     }
 
@@ -210,8 +210,14 @@ impl Models {
     /// thread to the cores you want them on. Results are the same for any number of threads.
     #[cfg(feature = "std")]
     pub fn set_threads(&mut self, threads: usize) {
+        self.set_threads_shared(threads);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn set_threads_shared(&self, threads: usize) {
         let threads = threads.min(par::MAX_THREADS);
-        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+        let next = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+        *self.exec.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Run the bigger steps through the host's parallel-for instead: `f(n, task)` must call `task(i)` for every i in
@@ -219,14 +225,23 @@ impl Models {
     /// too small to be worth splitting stay on one thread).
     #[cfg(feature = "std")]
     pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
+        self.set_parallel_for_shared(threads, f);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn set_parallel_for_shared(&self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
         let threads = threads.min(par::MAX_THREADS);
-        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
+        let next = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
+        *self.exec.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Runs `body` with this instance's threads.
     fn with_threads<R>(&self, body: impl FnOnce() -> R) -> R {
         #[cfg(feature = "std")]
-        let r = par::enter(self.exec.as_ref(), body);
+        let r = {
+            let exec = self.exec.read().unwrap_or_else(|e| e.into_inner()).clone();
+            par::enter(exec.as_ref(), body)
+        };
         #[cfg(not(feature = "std"))]
         let r = body();
         pool::clear(); // the pass's temporary buffers
