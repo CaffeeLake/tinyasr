@@ -1595,6 +1595,7 @@ pub struct Model {
     pub left: usize,
     pub chunk: usize,
     pub pieces: Vec<String>,
+    blocks: (u32, u32), // token ids: how many are shared by all languages, then how many each language has of its own
     /// The languages, in the model's order (its lang_embed rows and output blocks).
     pub langs: Vec<LangInfo>,
     /// VAD speech hysteresis thresholds: speech starts above `vad_on` and ends at or below `vad_off` (TZF7: "vad_on" /
@@ -2014,6 +2015,7 @@ impl Model {
             left,
             chunk,
             pieces: core::mem::take(&mut w.pieces),
+            blocks: (shared as u32, size as u32),
             langs,
             vad_on,
             vad_off,
@@ -2353,14 +2355,20 @@ impl Model {
 
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
     pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
-        let ids = self.joiner.out.ids_opt(lang)?;
-        crate::context::ContextGraph::from_sources(&self.pieces, &ids, sources, score)
+        crate::context::ContextGraph::from_sources(&self.pieces, &self.spelling(lang)?, sources, score)
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
+        crate::context::ContextGraph::from_phrases(&self.pieces, &self.spelling(lang)?, phrases, score)
+    }
+
+    /// The token ids a language spells words in: its own block (with the shared one), and all it may write for what that
+    /// cannot (a Latin word in Russian). Spanish has most English pieces twice and never writes the English block's.
+    fn spelling(&self, lang: usize) -> Option<Vec<Vec<u32>>> {
         let ids = self.joiner.out.ids_opt(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, &ids, phrases, score)
+        let (shared, size) = self.blocks;
+        Some(spelling_vocabs(ids, shared, size, lang))
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
@@ -2747,6 +2755,15 @@ impl Model {
         Stream::new(self, lang)
     }
 
+}
+
+/// Partition a language's allowed token IDs into own-block-first vocabularies for [`crate::context::ContextGraph`]:
+/// `[shared + own_block, all_allowed]` when the language also has access to block 0 (English), or `[all_allowed]`
+/// otherwise.
+fn spelling_vocabs(ids: Vec<u32>, shared: u32, size: u32, lang: usize) -> Vec<Vec<u32>> {
+    let start = shared + lang as u32 * size;
+    let own: Vec<u32> = ids.iter().copied().filter(|&id| id < shared || id >= start).collect();
+    if own.len() == ids.len() { vec![ids] } else { vec![own, ids] }
 }
 
 /// Whether a beam search wrote less than half the tokens greedy did.
@@ -3356,5 +3373,46 @@ mod tests {
         assert!(JoinerOut::build(2, vocab, jdim, 4, 3, true, &plain_langs, &plain_pieces, &jw, &jb).is_err());
         let too_many: Vec<LangInfo> = (0..257).map(|_| LangInfo::new("l")).collect();
         assert!(JoinerOut::build(257, 300, jdim, 1, 1, true, &too_many, &[], &jw, &jb).is_err());
+    }
+
+    #[test]
+    fn spelling_prefers_own_block_in_multilingual_vocab() {
+        // Multilingual en (0) + it (1) with shared=[0..=1], en=[2..=8], it=[9..=15] (12 is <eou>).
+        let pieces: Vec<String> = [
+            "<blk>", "▁",
+            // en block (2..=8)
+            "▁m", "▁ma", "m", "a", "r", "k", "w",
+            // it block (9..=15)
+            "ar", "▁m", "m", "<eou>", "a", "r", "▁z",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (n, shared, size, jdim) = (2usize, 2usize, 7usize, 16usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let langs = vec![LangInfo::new("en"), LangInfo::new("it")];
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+
+        let en_vocabs = spelling_vocabs(out.ids_opt(0).unwrap(), shared as u32, size as u32, 0);
+        assert_eq!(en_vocabs.len(), 1);
+
+        let it_vocabs = spelling_vocabs(out.ids_opt(1).unwrap(), shared as u32, size as u32, 1);
+        assert_eq!(it_vocabs.len(), 2);
+        assert!(it_vocabs[0].iter().all(|&id| id < 2 || id >= 9), "own block must exclude en block: {:?}", it_vocabs[0]);
+
+        // For Italian, "mar" must bias Italian block tokens [10 ("▁m"), 9 ("ar")], NOT English [3 ("▁ma"), 6 ("r")].
+        let cg = crate::context::ContextGraph::from_phrases(&pieces, &it_vocabs, &["mar", "wk"], 1.0).unwrap();
+        let (s1, d1) = cg.step(0, 10);
+        let (s2, d2) = cg.step(s1, 9);
+        assert_eq!(d1 + d2 + cg.finalize(s2), 2.0, "Italian block tokens should match");
+        assert_eq!(cg.step(0, 3).1, 0.0, "English block token must not match Italian word");
+
+        // Loanword "wk" (letters missing from Italian block) falls back to English block [1 ("▁"), 8 ("w"), 7 ("k")].
+        let (s, sum) = [1u32, 8, 7].iter().fold((0, 0.0), |(s, sum), &id| {
+            let (n, d) = cg.step(s, id);
+            (n, sum + d)
+        });
+        assert_eq!(sum + cg.finalize(s), 3.0, "English loanword should fall back to all allowed tokens");
     }
 }
