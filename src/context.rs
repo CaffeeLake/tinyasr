@@ -7,6 +7,7 @@
 //! 3. Compiles the top phrases into a compact Aho-Corasick automaton over BPE token IDs with exact partial-match
 //!    refund on failure fallback (Icefall / Sherpa-ONNX ContextGraph semantics).
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -44,25 +45,30 @@ pub struct ContextGraph {
 impl ContextGraph {
     /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `vocabs` (see [`BpeEncoder`]).
     /// Returns `None` if no biasable phrases are extracted.
-    pub fn from_sources(pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str, f32)], score: f32) -> Option<Self> {
-        let phrases = extract_phrases(pieces, vocabs, sources, MAX_PHRASES);
+    pub fn from_sources(
+        pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str, f32)], score: f32, lang: &str,
+    ) -> Option<Self> {
+        let phrases = extract_phrases(pieces, vocabs, sources, MAX_PHRASES, lang);
         if phrases.is_empty() {
             return None;
         }
         let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
-        Self::from_phrases(pieces, vocabs, &refs, score)
+        Self::from_phrases(pieces, vocabs, &refs, score, lang)
     }
 
     /// Build a context graph from explicit phrases using `pieces` and `vocabs` (see [`BpeEncoder`]).
     /// Unlike [`Self::from_sources`], explicit phrases that encode to a single BPE token
     /// (short acronyms, proper nouns, fillers) are kept: the caller named them on purpose.
     /// Returns `None` if none of the phrases encode into 1..=12 valid tokens.
-    pub fn from_phrases(pieces: &[String], vocabs: &[Vec<u32>], phrases: &[&str], score: f32) -> Option<Self> {
+    pub fn from_phrases(
+        pieces: &[String], vocabs: &[Vec<u32>], phrases: &[&str], score: f32, lang: &str,
+    ) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score.min(MAX_CONTEXT_SCORE) } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, vocabs);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
-            let trimmed = raw.trim();
+            let hint = normalize_hint(raw, lang);
+            let trimmed = hint.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -309,7 +315,9 @@ impl<'a> BpeEncoder<'a> {
 ///
 /// Drops common words that encode to a single BPE token (meaning the model already knows them well),
 /// URLs, emails, pure numbers, short (<3 char) tokens, and unpronounceable strings.
-pub fn extract_phrases(pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str, f32)], max_phrases: usize) -> Vec<String> {
+pub fn extract_phrases(
+    pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str, f32)], max_phrases: usize, lang: &str,
+) -> Vec<String> {
     if max_phrases == 0 || sources.is_empty() || pieces.is_empty() {
         return Vec::new();
     }
@@ -342,7 +350,8 @@ pub fn extract_phrases(pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str,
 
         for raw in text.split_whitespace() {
             let ends_sent = raw.ends_with(['.', '!', '?', '…', '\n']);
-            let cleaned = clean_token(raw);
+            let hint = normalize_hint(raw, lang);
+            let cleaned = clean_token(&hint);
             let char_len = cleaned.chars().count();
             if char_len < 3 || char_len > 32 || !is_pronounceable(cleaned) {
                 prev_sent_end = ends_sent;
@@ -406,6 +415,22 @@ pub fn extract_phrases(pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str,
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked.truncate(max_phrases);
     ranked.into_iter().map(|(display, _)| display).collect()
+}
+
+/// Match the Persian vocabulary even when a hint was typed with an Arabic keyboard.
+fn normalize_hint<'a>(s: &'a str, lang: &str) -> Cow<'a, str> {
+    let is_fa = lang.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("fa"));
+    let fold = |c| match c {
+        'ي' => Some('ی'),
+        'ك' => Some('ک'),
+        'ـ' | '\u{064b}'..='\u{0652}' => None,
+        _ => Some(c),
+    };
+    if is_fa && s.chars().any(|c| fold(c) != Some(c)) {
+        Cow::Owned(s.chars().filter_map(fold).collect())
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 /// Non-alphabetic combining marks that belong inside words in Indic and Southeast Asian scripts
@@ -595,6 +620,7 @@ mod tests {
                 ("hello the official channel video about Zapformer https://t.me/test добрый", 1.0),
             ],
             10,
+            "en",
         );
         assert!(extracted.iter().any(|w| w.eq_ignore_ascii_case("TinyASR")), "got {extracted:?}");
         assert!(extracted.iter().any(|w| w.eq_ignore_ascii_case("Zapformer")), "got {extracted:?}");
@@ -620,7 +646,7 @@ mod tests {
         let id = |s: &str| pieces.iter().position(|p| p == s).unwrap() as u32;
         let (um, okay, the, channel) = (id("▁um"), id("▁okay"), id("▁the"), id("▁channel"));
 
-        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["um"], 1.5)
+        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["um"], 1.5, "en")
             .expect("single-token hotword should build a graph");
         let (s1, d1) = cg.step(0, um);
         let (s2, d2) = cg.step(s1, 99); // next, unrelated token
@@ -629,7 +655,7 @@ mod tests {
 
         // A single-token phrase that is a prefix of a longer one: completing the
         // short phrase pays once, completing the long one pays per token.
-        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["um", "um okay"], 1.5).unwrap();
+        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["um", "um okay"], 1.5, "en").unwrap();
         let (s1, d1) = cg.step(0, um);
         let (s2, d2) = cg.step(s1, okay);
         assert!((d1 + d2 - 3.0).abs() < 1e-5, "um okay should pay 2 x 1.5, got {}", d1 + d2);
@@ -637,7 +663,7 @@ mod tests {
         assert!(d3.abs() < 1e-5, "no refund after a complete match, got {d3}");
 
         // Multi-token phrases keep working as before.
-        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["the channel"], 1.5).unwrap();
+        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["the channel"], 1.5, "en").unwrap();
         let (s1, d1) = cg.step(0, the);
         let (_, d2) = cg.step(s1, channel);
         assert!((d1 + d2 - 3.0).abs() < 1e-5, "the channel should pay 2 x 1.5, got {}", d1 + d2);
@@ -656,7 +682,7 @@ mod tests {
             }
         }
         let vocabs = [(1..pieces.len() as u32).collect()];
-        assert!(ContextGraph::from_sources(&pieces, &vocabs, &[("um okay the channel", 1.0)], 1.5).is_none());
+        assert!(ContextGraph::from_sources(&pieces, &vocabs, &[("um okay the channel", 1.0)], 1.5, "en").is_none());
     }
 
     #[test]
@@ -680,11 +706,11 @@ mod tests {
             "a_b_c 1234567890 ---...!!!",
         ];
         for s in nasty {
-            let _ = ContextGraph::from_sources(&pieces, &vocabs, &[(s, 2.0), (s, 1.0)], f32::NAN);
-            let _ = ContextGraph::from_sources(&pieces, &vocabs, &[(s, -1.0)], f32::INFINITY);
-            let _ = ContextGraph::from_phrases(&pieces, &vocabs, &[s], 0.0);
+            let _ = ContextGraph::from_sources(&pieces, &vocabs, &[(s, 2.0), (s, 1.0)], f32::NAN, "ru");
+            let _ = ContextGraph::from_sources(&pieces, &vocabs, &[(s, -1.0)], f32::INFINITY, "ru");
+            let _ = ContextGraph::from_phrases(&pieces, &vocabs, &[s], 0.0, "ru");
         }
-        if let Some(cg) = ContextGraph::from_phrases(&pieces, &vocabs, &["добрый"], 1.5) {
+        if let Some(cg) = ContextGraph::from_phrases(&pieces, &vocabs, &["добрый"], 1.5, "ru") {
             // Out-of-bounds state and token IDs must never panic.
             let _ = cg.step(u16::MAX, u32::MAX);
             let _ = cg.delta(u16::MAX, u32::MAX);
@@ -723,7 +749,7 @@ mod tests {
         let vocabs = [(1..pieces.len() as u32).collect()];
         let bpe = BpeEncoder::new(&pieces, &vocabs);
         for word in ["YouTube", "TinyASR", "iPhone", "GitHub"] {
-            let cg = ContextGraph::from_phrases(&pieces, &vocabs, &[word], 1.0)
+            let cg = ContextGraph::from_phrases(&pieces, &vocabs, &[word], 1.0, "en")
                 .unwrap_or_else(|| panic!("{word} should encode via lowercase fallback"));
             let lower = word.to_ascii_lowercase();
             let ids = bpe.encode_word(&lower).unwrap();
@@ -733,7 +759,7 @@ mod tests {
             });
             assert_eq!(sum + cg.finalize(s), ids.len() as f32, "{word}");
         }
-        let cg = ContextGraph::from_sources(&pieces, &vocabs, &[("YouTube TinyASR iPhone", 2.0)], 1.0)
+        let cg = ContextGraph::from_sources(&pieces, &vocabs, &[("YouTube TinyASR iPhone", 2.0)], 1.0, "en")
             .expect("from_sources should also bias CamelCase words on lowercase-only vocab");
         for lower in ["youtube", "tinyasr", "iphone"] {
             let ids = bpe.encode_word(lower).unwrap();
@@ -749,7 +775,7 @@ mod tests {
     fn huge_score_never_produces_nan_refund() {
         let pieces: Vec<String> = vec!["<blk>", "▁f", "▁fo", "ar", "o", "b"].into_iter().map(String::from).collect();
         let vocabs = [(1..pieces.len() as u32).collect()];
-        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["foobar"], f32::MAX).unwrap();
+        let cg = ContextGraph::from_phrases(&pieces, &vocabs, &["foobar"], f32::MAX, "en").unwrap();
         let (s1, d1) = cg.step(0, 2); // "▁fo"
         let (s2, d2) = cg.step(s1, 4); // "o"
         let (_, d3) = cg.step(s2, 3); // mismatch ("ar" instead of "b") triggers partial refund
@@ -760,7 +786,7 @@ mod tests {
     fn extract_phrases_dedups_keeping_highest_score() {
         let pieces: Vec<String> = vec!["<blk>", "▁f", "▁fo", "ar", "o", "b"].into_iter().map(String::from).collect();
         let vocabs = [(1..pieces.len() as u32).collect()];
-        let out = extract_phrases(&pieces, &vocabs, &[("foobar", 1.0), ("FooBar", 2.0), ("foobar", 1.5)], 8);
+        let out = extract_phrases(&pieces, &vocabs, &[("foobar", 1.0), ("FooBar", 2.0), ("foobar", 1.5)], 8, "en");
         assert_eq!(out, vec!["FooBar"]);
     }
 
@@ -837,9 +863,42 @@ mod tests {
             }
         }
         let vocabs = [(1..pieces.len() as u32).collect()];
-        let extracted = extract_phrases(&pieces, &vocabs, &[("කමෙන්ට් ශ්‍රී👨‍💻 රජීව්.", 2.0)], 10);
+        let extracted = extract_phrases(&pieces, &vocabs, &[("කමෙන්ට් ශ්‍රී👨‍💻 රජීව්.", 2.0)], 10, "si");
         for w in ["කමෙන්ට්", "ශ්‍රී", "රජීව්"] {
             assert!(extracted.iter().any(|x| x == w), "missing {w} in {extracted:?}");
         }
+    }
+
+    #[test]
+    fn persian_hints_match_the_model_spelling() {
+        let mut pieces = vec![String::from("<blk>")];
+        for p in ["▁کتاب", "\u{200c}ها", "▁کیش", "▁كي", "ش"] {
+            for (i, c) in p.char_indices() {
+                if pieces.len() == crate::text::EOU_TOKEN as usize {
+                    pieces.push("<eou>".into());
+                }
+                pieces.push(p[..i + c.len_utf8()].into());
+            }
+        }
+        let vocabs = [(1..pieces.len() as u32).collect()];
+        let id = |s: &str| pieces.iter().position(|p| p == s).unwrap() as u32;
+        let (ketab, ha, kish_fa, ki_ar) = (id("▁کتاب"), id("\u{200c}ها"), id("▁کیش"), id("▁كي"));
+        let books = "كِتـاب\u{200c}ها";
+        let raw = ContextGraph::from_sources(&pieces, &vocabs, &[(books, 2.0)], 1.0, "fa").unwrap();
+        let explicit = ContextGraph::from_phrases(&pieces, &vocabs, &[books], 1.0, "fa").unwrap();
+        for graph in [raw, explicit] {
+            let (state, first) = graph.step(0, ketab);
+            assert_eq!(first + graph.delta(state, ha), 2.0);
+        }
+        assert!(!is_pronounceable("کتاب\u{200c}\u{200c}ها"));
+
+        // Normalized single-piece word is kept in explicit phrases and still filtered in raw sources.
+        let kish = ContextGraph::from_phrases(&pieces, &vocabs, &["كيش"], 1.0, "fa").unwrap();
+        assert_eq!(kish.delta(0, kish_fa), 1.0);
+        assert!(ContextGraph::from_sources(&pieces, &vocabs, &[("كيش", 2.0)], 1.0, "fa").is_none());
+
+        // Arabic keeps its own letters (no Persian folding).
+        let ar = ContextGraph::from_phrases(&pieces, &vocabs, &["كيش"], 1.0, "ar").unwrap();
+        assert_eq!(ar.delta(0, ki_ar), 1.0);
     }
 }

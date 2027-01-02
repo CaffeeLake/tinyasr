@@ -2355,12 +2355,12 @@ impl Model {
 
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
     pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
-        crate::context::ContextGraph::from_sources(&self.pieces, &self.spelling(lang)?, sources, score)
+        crate::context::ContextGraph::from_sources(&self.pieces, &self.spelling(lang)?, sources, score, &self.langs.get(lang)?.code)
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
-        crate::context::ContextGraph::from_phrases(&self.pieces, &self.spelling(lang)?, phrases, score)
+        crate::context::ContextGraph::from_phrases(&self.pieces, &self.spelling(lang)?, phrases, score, &self.langs.get(lang)?.code)
     }
 
     /// The token ids a language spells words in: its own block (with the shared one), and all it may write for what that
@@ -3402,7 +3402,7 @@ mod tests {
         assert!(it_vocabs[0].iter().all(|&id| id < 2 || id >= 9), "own block must exclude en block: {:?}", it_vocabs[0]);
 
         // For Italian, "mar" must bias Italian block tokens [10 ("▁m"), 9 ("ar")], NOT English [3 ("▁ma"), 6 ("r")].
-        let cg = crate::context::ContextGraph::from_phrases(&pieces, &it_vocabs, &["mar", "wk"], 1.0).unwrap();
+        let cg = crate::context::ContextGraph::from_phrases(&pieces, &it_vocabs, &["mar", "wk"], 1.0, "it").unwrap();
         let (s1, d1) = cg.step(0, 10);
         let (s2, d2) = cg.step(s1, 9);
         assert_eq!(d1 + d2 + cg.finalize(s2), 2.0, "Italian block tokens should match");
