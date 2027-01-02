@@ -264,7 +264,7 @@ impl Models {
 pub struct Options {
     /// A monotonic clock (s). Re-decodes are spaced by how long they took, to keep them under ~1/3 of real time on a
     /// slow device; without a clock their time is estimated as `decode_rtf` x the audio.
-    pub clock: Option<Box<dyn Fn() -> f64>>,
+    pub clock: Option<Box<dyn Fn() -> f64 + Send>>,
     pub decode_rtf: f32,
     /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
     /// always greedy.
@@ -326,5 +326,16 @@ mod tests {
             let e = one_lang(&m, lang).unwrap_err();
             assert!(e.contains(why) && e.contains("en, ru, uk") && e.contains("tinylid_detect"), "{lang:?}: {e}");
         }
+    }
+
+    #[test]
+    fn session_and_models_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::Models>();
+        assert_send::<super::Options>();
+        assert_send::<super::Session<'_>>();
+        assert_send::<super::Transcription<'_>>();
+        assert_send::<super::Vad>();
+        assert_send::<super::lid::Model>();
     }
 }
