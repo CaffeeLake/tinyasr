@@ -408,27 +408,62 @@ pub fn extract_phrases(pieces: &[String], vocabs: &[Vec<u32>], sources: &[(&str,
     ranked.into_iter().map(|(display, _)| display).collect()
 }
 
+/// Non-alphabetic combining marks that belong inside words in Indic and Southeast Asian scripts
+/// (viramas/halants/al-lakuna, nuktas, tone marks, and conjunct/asat signs).
+fn is_word_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{093C}' | '\u{094D}' // Devanagari nukta, virama
+            | '\u{09BC}' | '\u{09CD}' // Bengali/Assamese nukta, virama
+            | '\u{0A3C}' | '\u{0A4D}' // Gurmukhi nukta, virama
+            | '\u{0ABC}' | '\u{0ACD}' // Gujarati nukta, virama
+            | '\u{0B3C}' | '\u{0B4D}' // Odia nukta, virama
+            | '\u{0BCD}' // Tamil pulli (virama)
+            | '\u{0C3C}' | '\u{0C4D}' // Telugu nukta, virama
+            | '\u{0CBC}' | '\u{0CCD}' // Kannada nukta, virama
+            | '\u{0D3B}' | '\u{0D3C}' | '\u{0D4D}' // Malayalam viramas
+            | '\u{0DCA}' // Sinhala al-lakuna (virama)
+            | '\u{0E47}'..='\u{0E4C}' | '\u{0E4E}' // Thai tone & diacritic marks
+            | '\u{0EBA}' | '\u{0EC8}'..='\u{0ECC}' | '\u{0ECE}' // Lao virama & tone marks
+            | '\u{1037}' | '\u{1039}' | '\u{103A}' // Myanmar dot-below, virama, asat
+            | '\u{17C9}'..='\u{17D3}' | '\u{17DD}' // Khmer coeng & signs
+    )
+}
+
 fn clean_token(raw: &str) -> &str {
-    let s = raw.trim_start_matches(|c: char| matches!(c, '@' | '#' | '(' | '[' | '{' | '"' | '\'' | '«' | '“' | '—' | '–' | '-'));
-    s.trim_end_matches(|c: char| !c.is_alphanumeric())
+    let s = raw.trim_start_matches(|c: char| {
+        matches!(c, '@' | '#' | '(' | '[' | '{' | '"' | '\'' | '«' | '“' | '—' | '–' | '-' | '\u{200C}' | '\u{200D}')
+    });
+    // Keep trailing combining marks (e.g. Sinhala/Tamil virama) while trimming punctuation
+    // and edge joiners (so trailing ZWJ emojis like "TinyASR👨‍💻" strip cleanly).
+    s.trim_end_matches(|c: char| !c.is_alphanumeric() && !is_word_mark(c))
 }
 
 fn is_pronounceable(s: &str) -> bool {
+    if s.chars().next().is_some_and(|c| is_word_mark(c) || matches!(c, '\u{200C}' | '\u{200D}')) {
+        return false;
+    }
     let mut letters = 0usize;
     let mut digits = 0usize;
+    let mut prev_joiner = false;
     for c in s.chars() {
         if c == '_' || c == '/' || c == '=' || c == '\\' {
             return false;
         }
+        let joiner = matches!(c, '\u{200C}' | '\u{200D}');
+        if joiner && prev_joiner {
+            return false;
+        }
+        prev_joiner = joiner;
         if c.is_alphabetic() {
             letters += 1;
         } else if c.is_numeric() {
             digits += 1;
-        } else if !matches!(c, '-' | '\'' | '’') {
+        } else if !is_word_mark(c) && !joiner && !matches!(c, '-' | '\'' | '’') {
             return false;
         }
     }
-    letters >= 2 && digits <= 2
+    !prev_joiner && letters >= 2 && digits <= 2
 }
 
 fn ortho_flags(s: &str, mid_sentence: bool) -> (bool, bool, bool) {
@@ -727,5 +762,84 @@ mod tests {
         let vocabs = [(1..pieces.len() as u32).collect()];
         let out = extract_phrases(&pieces, &vocabs, &[("foobar", 1.0), ("FooBar", 2.0), ("foobar", 1.5)], 8);
         assert_eq!(out, vec!["FooBar"]);
+    }
+
+    #[test]
+    fn clean_token_preserves_trailing_marks_and_strips_emojis() {
+        for (raw, want) in [
+            ("බුදුරජාණන්.", "බුදුරජාණන්"),
+            ("රජීව්,", "රජීව්"),
+            ("தமிழ்!", "தமிழ்"),
+            ("เชียงใหม่.", "เชียงใหม่"),
+            ("လို့.", "လို့"),
+            ("សប្តាហ៍.", "សប្តាហ៍"),
+            ("TinyASR👨‍💻", "TinyASR"),
+            ("Zapformer❤️‍🔥", "Zapformer"),
+            ("ශ්‍රී👨‍💻", "ශ්‍රී"),
+            ("රජීව්\u{200D}🔥", "රජීව්"),
+            ("Telegram\u{200C}.", "Telegram"),
+            ("\u{200D}TinyASR", "TinyASR"),
+        ] {
+            assert_eq!(clean_token(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn is_pronounceable_handles_indic_sea_marks_and_rejects_junk() {
+        // One word per script arm in `is_word_mark`, plus Persian ZWNJ and Sinhala ZWJ.
+        for word in [
+            "कृष्ण",       // Devanagari
+            "পশ্চিমবঙ্গ", // Bengali
+            "ਪ੍ਰਧਾਨ",     // Gurmukhi
+            "પ્રેમ",       // Gujarati
+            "ପ୍ରଧାନ",     // Odia
+            "தமிழ்",       // Tamil
+            "కృష్ణ",       // Telugu
+            "ಕನ್ನಡ",       // Kannada
+            "കൃഷ്ണ",       // Malayalam
+            "ශ්‍රී",       // Sinhala (al-lakuna + ZWJ)
+            "කමෙන්ට්",     // Sinhala (internal + trailing al-lakuna)
+            "เชียงใหม่",   // Thai
+            "ບ້ານ",        // Lao
+            "မြန်မာ",     // Myanmar
+            "ភ្នំពេញ",     // Khmer
+            "می\u{200C}خواهم", // Persian ZWNJ
+        ] {
+            assert!(
+                word.chars().any(|c| !c.is_alphanumeric()),
+                "test word must contain a non-alphanumeric mark: {word}"
+            );
+            assert!(is_pronounceable(word), "expected pronounceable: {word}");
+        }
+
+        for bad in [
+            "\u{0DCA}\u{0DCA}\u{0DCA}", // mark-only
+            "ක\u{0DCA}\u{0DCA}",        // single letter + marks
+            "\u{0DCA}කමෙන්ට්",          // leading combining mark
+            "a\u{200D}\u{200D}b",       // repeated joiners
+            "\u{200C}ab",               // leading joiner
+            "ab\u{200C}",               // trailing joiner
+            "H\u{0338}e\u{0336}l\u{0335}o", // Zalgo combining marks
+        ] {
+            assert!(!is_pronounceable(bad), "expected rejected: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn extract_phrases_keeps_sinhala_al_lakuna_and_zwj() {
+        let mut pieces = vec![String::from("<blk>")];
+        for p in ["▁කමෙ", "න්", "ට්", "▁ශ්", "\u{200D}රී", "▁රජී", "ව්"] {
+            for (i, c) in p.char_indices() {
+                if pieces.len() == crate::text::EOU_TOKEN as usize {
+                    pieces.push("<eou>".into());
+                }
+                pieces.push(p[..i + c.len_utf8()].into());
+            }
+        }
+        let vocabs = [(1..pieces.len() as u32).collect()];
+        let extracted = extract_phrases(&pieces, &vocabs, &[("කමෙන්ට් ශ්‍රී👨‍💻 රජීව්.", 2.0)], 10);
+        for w in ["කමෙන්ට්", "ශ්‍රී", "රජීව්"] {
+            assert!(extracted.iter().any(|x| x == w), "missing {w} in {extracted:?}");
+        }
     }
 }
