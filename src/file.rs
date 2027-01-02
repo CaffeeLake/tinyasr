@@ -19,7 +19,7 @@ use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_qu
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
-/// Frames of silence that end a sentence.
+/// Frames of silence that end a sentence with an end-of-turn head (3.0 s); without a head: 1.6 s (40 frames), as live.
 const LONG: usize = 75;
 /// Frames of silence (1 s) kept before speech the VAD has not flagged yet: what `compress` keeps before a piece's first
 /// speech when the audio is given whole.
@@ -274,15 +274,16 @@ impl Transcription<'_> {
         // the same or better (FLEURS, LibriSpeech, Golos, VOA: WER within +-0.3 of decoding the piece again with the
         // silence added, no last words lost)
         let share = self.m.asr.has_head();
+        let long = long_silence(share);
         loop {
             let Some(first) = self.speech_from(self.open0) else {
                 if self.audio_eof {
                     // No more speech can follow, so the trailing silence counts toward progress.
                     self.open0 = n;
                 } else {
-                    // After a full LONG (3 s) stretch of silence, left context from the previous piece is stale:
-                    // clear it so long silent stretches after a cut don't grow the audio buffer unboundedly.
-                    if self.ctx > 0 && n.saturating_sub(self.open0) >= LONG {
+                    // After a full silence cut (3 s with a head, 1.6 s without), left context from the previous piece
+                    // is stale: clear it so long silent stretches after a cut don't grow the audio buffer unboundedly.
+                    if self.ctx > 0 && n.saturating_sub(self.open0) >= long {
                         self.ctx = 0;
                     }
                     if self.ctx == 0 {
@@ -295,7 +296,7 @@ impl Transcription<'_> {
                 }
                 return None;
             };
-            // the piece: up to 3 s of silence, at most CAP of audio from its first speech
+            // the piece: up to `long` frames of silence (3 s with a head, 1.6 s without), at most CAP of audio from its first speech
             let cap_end = first + (CAP / FR) as usize;
             // its flags, the 0.24 s looked into after it, and some for the words' times (see `out`)
             self.heard_to(cap_end + 6 + tail_pad);
@@ -305,7 +306,7 @@ impl Transcription<'_> {
             // If an EOU check at 0.24 s of silence returned <= 0.5 and no more speech follows before EOF,
             // keep both its encoder output and EOU score so `last` does not re-encode twice.
             let mut trail_eou: Option<(Option<(Vec<i64>, (Vec<f32>, usize))>, f64, Option<f32>)> = None;
-            while b < n && b < cap_end && quiet < LONG {
+            while b < n && b < cap_end && quiet < long {
                 if self.vf_at(b) {
                     quiet = 0;
                     trail_eou = None;
@@ -347,9 +348,9 @@ impl Transcription<'_> {
                     }
                 }
             }
-            let end = eou || quiet >= LONG; // the sentence is over: a dot if the model wrote none
+            let end = eou || quiet >= long; // the sentence is over: a dot if the model wrote none
             if !self.audio_eof {
-                // Before EOF, wait until the piece reaches a boundary (EOU, 3 s silence, or 20 s cap)
+                // Before EOF, wait until the piece reaches a boundary (EOU, silence cut, or 20 s cap)
                 // plus 1 s of VAD lookahead for `spans`.
                 if (!end && b < cap_end) || b + tail_pad > n {
                     return None;
@@ -570,7 +571,51 @@ impl Transcription<'_> {
     }
 }
 
+/// Silence frames before a sentence cut (3.0 s with an EOU head, 1.6 s without, matching `Session`).
+fn long_silence(has_head: bool) -> usize {
+    if has_head { LONG } else { 40 }
+}
+
 /// Frame halfway between word j and j + 1.
 fn cut(ws: &[W], j: usize) -> usize {
     ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_silence_matches_live_threshold() {
+        assert_eq!(long_silence(true), 75);
+        assert_eq!(long_silence(false), 40);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn headless_model_cuts_and_reclaims_at_40_frames() {
+        let dir = std::env::var_os("TINYASR_TEST_MODELS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models")));
+        let Ok(mut m) = Models::load_file(dir.join("en.tzf"), dir.join("silero_vad.onnx")) else { return };
+        m.asr.clear_head();
+
+        // 1. Stale left context reclaim after 1.6 s (40 frames) of idle silence (not 3.0 s / 75 frames).
+        let mut tr = Transcription::new(&m, "en", 1).unwrap();
+        tr.ctx = MAX_CTX;
+        tr.push(&vec![0.0; 45 * FR as usize]);
+        assert!(tr.next().is_none());
+        assert_eq!(tr.ctx, 0, "headless model should clear stale ctx after 40 silent frames");
+        assert!(tr.open0 > 0, "headless model should advance open0 after clearing stale ctx");
+
+        // 2. Speech followed by 40 frames of silence + 25 frames lookahead (65 silent frames < 75)
+        // must cut at frame 50 (10 speech + 40 silence) instead of waiting for 75 frames.
+        let mut tr2 = Transcription::new(&m, "en", 1).unwrap();
+        let total = 75usize;
+        tr2.push(&vec![0.0; total * FR as usize]);
+        tr2.vf = (0..total).map(|i| i < 10).collect();
+        tr2.vad_done = total * FR as usize;
+        let _ = tr2.next();
+        assert_eq!(tr2.open0, 50, "headless model should cut after 40 frames (1.6 s) of silence");
+    }
 }
