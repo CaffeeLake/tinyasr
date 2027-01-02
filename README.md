@@ -2,6 +2,8 @@
 
 **tinyasr** is a lightweight speech recognition library and collection of quantized INT4 Zipformer models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly).
 
+> **2 Jan 2027**: [New English model, 25% more accurate.](https://github.com/dkaraush/tinyasr/commit/17d480f8b9fba8cce6e46d91e4c66a339df0e00a)
+
 **Integrating into your app**: [INTEGRATION.md](INTEGRATION.md)
 
 **Live Web Demo**: https://dkaraush.github.io/tinyasr/web/
